@@ -1,0 +1,15 @@
+# Dependency (Gak usah diupload, berat)
+node_modules/
+
+# Logs
+logs
+*.log
+npm-debug.log*
+
+# Sesi WhatsApp (PENTING: Jangan diupload, ini rahasia login Anda)
+.wwebjs_auth/
+.wwebjs_cache/
+
+# System Files
+.DS_Store
+Thumbs.db
