@@ -37,6 +37,10 @@ client.on('ready', () => {
 });
 
 client.on('message', async msg => {
+    // Abaikan jika pesan tidak memiliki teks (misalnya gambar/sticker tanpa caption)
+    if (!msg.body) return;
+
+    // Simpan teks pesan yang sudah diubah ke huruf kecil ke dalam variabel
     const pesan = msg.body.toLowerCase();
 
     // --- 1. MENU UTAMA (.tanya) ---
@@ -44,10 +48,10 @@ client.on('message', async msg => {
         const menuMsg = `
 🤖 *MAIN MENU BOT*
 
-1️⃣ *.cekpb*
+1️⃣ *.cekpb / .pb*
    👉 Laporan PB (Siap Picking/Struk) hari ini.
 
-2️⃣ *.sales*
+2️⃣ *.sales / .ceksales*
    👉 Laporan Sales, Margin, & Member Real-time.
 
 3️⃣ *.tanya*
@@ -56,29 +60,13 @@ client.on('message', async msg => {
 _Silakan ketik perintah di atas._
         `.trim();
         msg.reply(menuMsg);
-        return; // Stop disini agar tidak lanjut ke bawah
     }
 
-    // --- 2. LOGIC CEK PB (Codingan lama Anda) ---
-    if (pesan === '.cekpb' || pesan === '.laporan') {
-       // ... codingan PB yang sudah jalan ...
-    }
-
-    // --- 3. LOGIC CEK SALES (Codingan lama Anda) ---
-    if (pesan === '.sales' || pesan === '.ceksales') {
-       // ... codingan Sales yang sudah jalan ...
-    }
-});
-
-client.on('message', async msg => {
-    if (msg.body.toLowerCase() === '.cekpb' || msg.body.toLowerCase() === '.laporan') {
-        
+    // --- 2. FITUR LAPORAN PB ---
+    else if (pesan === '.cekpb' || pesan === '.pb') {
         console.log(`User ${msg.from} meminta laporan PB.`);
         
         try {
-            // --- QUERY YANG SUDAH DIPERBAIKI ---
-            // Kita bungkus query "benar" Anda ke dalam subquery (t)
-            // lalu kita GROUP BY status untuk mendapatkan jumlahnya.
             const queryText = `
                 SELECT 
                     t.status, 
@@ -108,7 +96,6 @@ client.on('message', async msg => {
             const res = await db.query(queryText);
             const rows = res.rows;
 
-            // Hitung Total Keseluruhan
             let totalRows = 0;
             let statusList = '';
 
@@ -116,19 +103,16 @@ client.on('message', async msg => {
                 rows.forEach(row => {
                     const count = parseInt(row.jumlah);
                     totalRows += count;
-                    // Format: Nama Status : Jumlah
                     statusList += `• ${row.status} : ${count}\n`;
                 });
             } else {
                 statusList = '• Tidak ada data PB hari ini.\n';
             }
 
-            // Ambil Tanggal Hari Ini (Format Indo)
             const today = new Date().toLocaleDateString('id-ID', {
                 weekday: 'long', year: 'numeric', month: 'long', day: 'numeric'
             });
 
-            // Format Pesan Balasan
             const replyMsg = `
 📊 *LAPORAN PB HARI INI*
 📅 ${today}
@@ -143,13 +127,13 @@ _Data diambil real-time dari server._
             msg.reply(replyMsg);
 
         } catch (err) {
-            console.error('Error Query:', err);
-            msg.reply('❌ Terjadi kesalahan saat mengambil data laporan.');
+            console.error('Error Query PB:', err);
+            msg.reply('❌ Terjadi kesalahan saat mengambil data laporan PB.');
         }
     }
-    // --- FITUR CEK SALES ---
-    if (msg.body.toLowerCase() === '.ceksales' || msg.body.toLowerCase() === '.sales') {
-        
+
+    // --- 3. FITUR CEK SALES ---
+    else if (pesan === '.ceksales' || pesan === '.sales') {
         console.log(`User ${msg.from} meminta laporan Sales.`);
         
         try {
@@ -226,11 +210,10 @@ _Data diambil real-time dari server._
             if (res.rows.length > 0) {
                 const data = res.rows[0];
 
-                // --- Helper Format Rupiah ---
                 const formatRupiah = (angka) => {
                     return new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(angka || 0);
                 };
-                // --- Helper Format Angka Biasa ---
+                
                 const formatAngka = (angka) => {
                     return new Intl.NumberFormat('id-ID').format(angka || 0);
                 };
@@ -264,8 +247,6 @@ _Data Real-time_
             msg.reply('❌ Terjadi kesalahan saat menarik data sales.');
         }
     }
-
 });
-
 
 client.initialize();
