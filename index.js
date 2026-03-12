@@ -27,26 +27,13 @@ const client = new Client({
 });
 
 // --- KONFIGURASI NOTIFIKASI OTOMATIS ---
-// Ganti dengan nomor WA tujuan notifikasi (gunakan format 628xxx@c.us untuk nomor pribadi atau ID grup untuk grup)
 const TARGET_NUMBER = '6283137952543-1589357426@g.us'; 
-const INTERVAL_CEK_MENIT = 5; // Cek setiap 5 menit
+const INTERVAL_CEK_MENIT = 5; // Cek Kasir & PB setiap 5 menit
 
-// Variabel memori untuk menyimpan kasir yang sudah dilaporkan closing hari ini
+// Variabel memori agar tidak spam
 let notifiedClosedCashiers = new Set();
-let lastCheckDate = new Date().toLocaleDateString('id-ID');
-
-// Generate QR Code di terminal
-client.on('qr', (qr) => {
-    qrcode.generate(qr, { small: true });
-    console.log('Silakan scan QR Code di atas dengan WhatsApp Anda.');
-});
-
-client.on('ready', () => {
-    console.log('✅ Bot WhatsApp siap digunakan!');
-    setInterval(checkKasirClosing, INTERVAL_CEK_MENIT * 60 * 1000);
-    console.log(`✅ Auto-cek Kasir Closing diaktifkan (Setiap ${INTERVAL_CEK_MENIT} menit).`);
-});
-
+let notifiedPBWithOngkir = new Set();
+let lastCheckDate = new Date().toISOString().split('T')[0]; // Format: YYYY-MM-DD
 
 // Fungsi Format Rupiah Global
 const formatRupiah = (angka) => {
@@ -57,15 +44,44 @@ const formatAngka = (angka) => {
     return new Intl.NumberFormat('id-ID').format(angka || 0);
 };
 
-// --- FUNGSI AUTO CEK KASIR CLOSING ---
-async function checkKasirClosing() {
-    // Reset memori notifikasi setiap berganti hari
-    const today = new Date().toLocaleDateString('id-ID');
+// Fungsi Reset Memori Harian
+function handleDailyReset() {
+    const today = new Date().toISOString().split('T')[0];
     if (today !== lastCheckDate) {
+        console.log(`--- Ganti Hari (${lastCheckDate} -> ${today}): Reset Memori Kasir ---`);
         notifiedClosedCashiers.clear();
+        // Catatan: notifiedPBWithOngkir TIDAK di-clear harian agar PB pending bulan ini 
+        // tidak dikirim berulang-ulang setiap berganti hari.
         lastCheckDate = today;
     }
+}
 
+// Generate QR Code di terminal
+client.on('qr', (qr) => {
+    qrcode.generate(qr, { small: true });
+    console.log('Silakan scan QR Code di atas dengan WhatsApp Anda.');
+});
+
+// Event saat Bot Ready
+client.on('ready', () => {
+    console.log('✅ Bot WhatsApp siap digunakan!');
+    
+    // Jalankan sekali saat baru nyala
+    checkKasirClosing();
+    checkPBWithOngkir();
+
+    // Set interval loop untuk pengecekan background
+    setInterval(() => {
+        handleDailyReset(); // Cek ganti hari dulu
+        checkKasirClosing();
+        checkPBWithOngkir();
+    }, INTERVAL_CEK_MENIT * 60 * 1000);
+
+    console.log(`✅ Auto-cek Kasir & PB Ongkir diaktifkan (Setiap ${INTERVAL_CEK_MENIT} menit).`);
+});
+
+// --- FUNGSI AUTO CEK KASIR CLOSING ---
+async function checkKasirClosing() {
     try {
         const queryCekKasir = `
             SELECT SLS.STAT AS STATION,
@@ -145,24 +161,18 @@ async function checkKasirClosing() {
         `;
 
         const res = await db.query(queryCekKasir);
-        
         let newClosed = [];
 
         res.rows.forEach(row => {
-            // Identifier unik untuk memori: Station + Kasir
             const identifier = `${row.station}-${row.kasir}`;
-            
-            // Filter: Kasir = CLOSING dan BUKAN ONL
             if (row.status === 'CLOSING' && row.kasir !== 'ONL') {
-                // Cek apakah belum pernah dinotif hari ini
                 if (!notifiedClosedCashiers.has(identifier)) {
                     newClosed.push(row);
-                    notifiedClosedCashiers.add(identifier); // Simpan ke ingatan
+                    notifiedClosedCashiers.add(identifier);
                 }
             }
         });
 
-        // Jika ada kasir yang baru saja closing, kirim pesan
         if (newClosed.length > 0) {
             let msgStr = `🚨 *NOTIFIKASI KASIR CLOSING* 🚨\n`;
             msgStr += `Pukul: ${new Date().toLocaleTimeString('id-ID')}\n\n`;
@@ -178,19 +188,75 @@ async function checkKasirClosing() {
             client.sendMessage(TARGET_NUMBER, msgStr.trim());
             console.log(`Berhasil mengirim notif closing otomatis untuk ${newClosed.length} kasir.`);
         }
-
     } catch (err) {
         console.error('Error saat auto-cek Kasir Closing:', err);
     }
 }
 
+// --- FUNGSI AUTO CEK PB DENGAN ONGKIR ---
+async function checkPBWithOngkir() {
+    try {
+        const queryOngkir = `
+            SELECT
+                obi_notrans AS NO_PB,
+                obi_nopb AS NOPB,
+                obi_kdmember AS MEMBER,
+                cus_namamember AS NAMA,
+                cus_alamatmember8 AS TUJUAN_KIRIM,
+                obi_tglpb AS TGL_PB,
+                obi_ekspedisi AS ONGKIR,
+                obi_ttlorder + obi_ttlppn - obi_ttldiskon AS RP_PESANAN
+            FROM
+                tbtr_obi_h
+            LEFT JOIN
+                tbmaster_customer ON obi_kdmember = cus_kodemember
+            WHERE 
+                obi_tglpb BETWEEN DATE_TRUNC('month', CURRENT_DATE) AND CURRENT_DATE
+                AND obi_kdekspedisi IN ('Indopaket Mobil (Max 2 Ton)', 'Indopaket Motor (Max 25kg) NEXTDAY')
+                AND obi_recid IS NULL
+                AND obi_EKSPEDISI > '1'
+            ORDER BY
+                obi_tglpb ASC
+        `;
+
+        const res = await db.query(queryOngkir);
+        let newPBFound = [];
+
+        res.rows.forEach(row => {
+            if (!notifiedPBWithOngkir.has(row.nopb)) {
+                newPBFound.push(row);
+                notifiedPBWithOngkir.add(row.nopb); // Tandai ke memori (gak akan dikirim ulang)
+            }
+        });
+
+        if (newPBFound.length > 0) {
+            let msgStr = `🚚 *ADA PB BARU DENGAN ONGKIR* 🚚\n`;
+            msgStr += `Periode: Bulan Berjalan\n\n`;
+
+            newPBFound.forEach(pb => {
+                msgStr += `📄 *No PB:* ${pb.nopb}\n`;
+                msgStr += `👤 *Member:* ${pb.member} - ${pb.nama.trim()}\n`;
+                msgStr += `📍 *Tujuan:* ${pb.tujuan_kirim || '-'}\n`;
+                msgStr += `💰 *Ongkir:* ${formatRupiah(pb.ongkir)}\n`;
+                msgStr += `💵 *Total Pesanan:* ${formatRupiah(pb.rp_pesanan)}\n`;
+                msgStr += `---------------------------\n`;
+            });
+
+            client.sendMessage(TARGET_NUMBER, msgStr.trim());
+            console.log(`✅ Berhasil mengirim notif ongkir untuk ${newPBFound.length} PB baru.`);
+        }
+    } catch (err) {
+        console.error('❌ Error saat cek PB Ongkir:', err);
+    }
+}
+
+// --- EVENT LISTENER UNTUK PESAN (COMMAND BOT) ---
 client.on('message', async msg => {
-    // Abaikan jika pesan tidak memiliki teks (misalnya gambar/sticker tanpa caption)
     if (!msg.body) return;
 
-    // Simpan teks pesan yang sudah diubah ke huruf kecil ke dalam variabel
     const pesan = msg.body.toLowerCase();
-// --- FITUR BANTUAN CEK ID GRUP ---
+
+    // --- FITUR BANTUAN CEK ID GRUP ---
     if (pesan === '.cekid') {
         console.log('ID Chat/Grup ini:', msg.from);
         msg.reply(`ID untuk chat/grup ini adalah:\n*${msg.from}*`);
@@ -235,7 +301,6 @@ _Silakan ketik perintah di atas._
         console.log(`User ${msg.from} meminta laporan PB.`);
         
         try {
-            // Query 1: Status PB
             const queryStatusText = `
                 SELECT 
                     t.status, 
@@ -262,23 +327,21 @@ _Silakan ketik perintah di atas._
                 ORDER BY jumlah DESC;
             `;
 
-            // Query 2: Total Sales PB
             const querySalesText = `
-                            SELECT SUM(
-                        ROUND(
-                            (CASE 
-                                WHEN COALESCE(d.obi_qtyrealisasi, 0) <> 0 THEN d.obi_qtyrealisasi 
-                                ELSE d.obi_qtyorder 
-                            END) * (d.obi_hargasatuan + COALESCE(d.obi_ppn, 0) - COALESCE(d.obi_diskon, 0))
-                        )
-                    ) as total_sales
+                SELECT SUM(
+                    ROUND(
+                        (CASE 
+                            WHEN COALESCE(d.obi_qtyrealisasi, 0) <> 0 THEN d.obi_qtyrealisasi 
+                            ELSE d.obi_qtyorder 
+                        END) * (d.obi_hargasatuan + COALESCE(d.obi_ppn, 0) - COALESCE(d.obi_diskon, 0))
+                    )
+                ) as total_sales
                 FROM tbtr_obi_h h
                 JOIN tbtr_obi_d d ON h.obi_notrans = d.obi_notrans AND h.obi_tgltrans = d.obi_tgltrans
                 WHERE h.obi_tglorder::date = current_date
                 AND (h.obi_recid IS NULL OR h.obi_recid NOT LIKE 'B%');
             `;
 
-            // Eksekusi kedua query secara bersamaan untuk mempercepat respon bot
             const [resStatus, resSales] = await Promise.all([
                 db.query(queryStatusText),
                 db.query(querySalesText)
@@ -300,9 +363,7 @@ _Silakan ketik perintah di atas._
                 statusList = '• Tidak ada data PB hari ini.\n';
             }
 
-            // Ambil nominal sales dan format ke Rupiah
             const totalSalesPB = salesRow.total_sales ? parseFloat(salesRow.total_sales) : 0;
-
             const today = new Date().toLocaleDateString('id-ID', {
                 weekday: 'long', year: 'numeric', month: 'long', day: 'numeric'
             });
@@ -441,180 +502,42 @@ _Data Real-time_
         msg.reply('⏳ Sedang menarik data rekap SPI yang cukup besar. Mohon tunggu sebentar...');
 
         try {
-            // Query 1: Rekap Ekspedisi
             const qEkspedisi = `
                 select 
-                    dtl_tanggal,
-                    Ekspedisi,
-                    COUNT(DISTINCT dtl_cusno) AS member,
-                    count(obi_nopb) jumlah_pb,
-                    round(sum(gross),0) gross,
-                    round(sum(netto),0) netto,
-                    round(sum(margin),0) margin,
-                    round(((sum(margin)) / (sum(netto)))*100,2) prsnt,
-                    coalesce(sum(ongkir),0) ongkir,
-                    round((sum(margin)) - coalesce(sum(ongkir),0)) margin_afs,
-                    round((round((sum(margin)) - coalesce(sum(ongkir),0))) / (sum(netto))*100,2) prsnt_mrgnt
-                    from
-                    (select 
-                    to_char(dtl_tanggal,'dd-mm-yy') dtl_tanggal,
-                    obi_nopb,
-                    dtl_cusno,
-                    Ekspedisi,
-                    sum(dtl_gross) gross,
-                    sum(dtl_netto) netto,
-                    sum(dtl_margin) margin
-                    from
-                    (SELECT distinct
-                        dtl_outlet, dtl_suboutlet, dtl_cusno, dtl_namamember, dtl_struk_PB,
-                        obi_nopb, dtl_tanggal, dtl_struk, dtl_prdcd_ctn, dtl_qty_pcs,
-                        dtl_gross, dtl_netto, dtl_margin, ekspedisi, TIPE_BAYAR
-                    FROM
-                    (SELECT distinct * FROM
-                    (select distinct * from
-                    (select distinct * from
-                    (select distinct
-                      dtl_rtype, dtl_tanggal, dtl_jam, dtl_struk, dtl_stat, dtl_kasir,
-                      dtl_no_struk, dtl_seqno, dtl_prdcd_ctn, dtl_prdcd, dtl_nama_barang,
-                      dtl_unit, dtl_frac, dtl_tag, dtl_bkp, dtl_qty_pcs, dtl_qty,
-                      dtl_harga_jual, dtl_diskon,
-                      case when dtl_rtype='S' then dtl_gross else dtl_gross * -1 end as dtl_gross,
-                      case when dtl_rtype='R' then (dtl_netto * -1) else dtl_netto end as dtl_netto,
-                      case when dtl_rtype='R' then (dtl_hpp * -1) else dtl_hpp end as dtl_hpp,
-                      case when dtl_rtype='S' then dtl_netto - dtl_hpp else (dtl_netto - dtl_hpp) * -1 end as dtl_margin,
-                      dtl_k_div, dtl_nama_div, dtl_k_dept, dtl_nama_dept, dtl_k_katb, dtl_nama_katb,
-                      dtl_cusno, dtl_namamember, dtl_memberkhusus, dtl_outlet, dtl_suboutlet,
-                      dtl_kategori, dtl_sub_kategori, dtl_tipemember, dtl_group_member,
-                      hgb_kodesupplier as dtl_kodesupplier, sup_namasupplier as dtl_namasupplier
-                    from (
-                      select  distinct
-                        date_trunc('day', trjd_transactiondate) as dtl_tanggal,
-                        to_char(trjd_transactiondate, 'hh24:mi:ss') as dtl_jam,
-                        to_char(trjd_transactiondate, 'yyyymmdd') ||trjd_cashierstation|| trjd_create_by || trjd_transactionno || trjd_transactiontype as dtl_struk,
-                        trjd_cashierstation as dtl_stat, trjd_create_by as dtl_kasir, trjd_transactionno as dtl_no_struk,
-                        substr(trjd_prdcd, 1, 6) || '0' as dtl_prdcd_ctn, trjd_prdcd as dtl_prdcd,
-                        prd_deskripsipanjang as dtl_nama_barang, prd_unit as dtl_unit, prd_frac as dtl_frac,
-                        coalesce(prd_kodetag, ' ') as dtl_tag, trjd_flagtax1 as dtl_bkp, trjd_transactiontype as dtl_rtype,
-                        trim(trjd_divisioncode) as dtl_k_div, div_namadivisi as dtl_nama_div,
-                        substr(trjd_division, 1, 2) as dtl_k_dept, dep_namadepartement as dtl_nama_dept,
-                        substr(trjd_division, 3, 2) as dtl_k_katb, kat_namakategori as dtl_nama_katb,
-                        trjd_cus_kodemember as dtl_cusno, cus_namamember as dtl_namamember,
-                        cus_flagmemberkhusus as dtl_memberkhusus, cus_kodeoutlet as dtl_outlet,
-                        upper(cus_kodesuboutlet) as dtl_suboutlet, crm_kategori as dtl_kategori,
-                        crm_subkategori as dtl_sub_kategori, trjd_quantity as dtl_qty, trjd_unitprice as dtl_harga_jual,
-                        trjd_discount as dtl_diskon, trjd_seqno as dtl_seqno,
-                        case when cus_jenismember = 'T' then 'TMI' when cus_flagmemberkhusus = 'Y' then 'KHUSUS' when trjd_create_by in ('IDM', 'ID1', 'ID2') then 'IDM' when trjd_create_by in ('OMI', 'BKL') then 'OMI' else 'REGULER' end as dtl_tipemember,
-                        case when cus_flagmemberkhusus = 'Y' then 'GROUP_1_KHUSUS' when trjd_create_by = 'IDM' then 'GROUP_2_IDM' when trjd_create_by in ('OMI', 'BKL') then 'GROUP_3_OMI' when cus_flagmemberkhusus is null and cus_kodeoutlet = '6' then 'GROUP_4_END_USER' else 'GROUP_5_OTHERS' end as dtl_group_member,
-                        case when prd_unit = 'KG' and prd_frac = 1000 then trjd_quantity else trjd_quantity * prd_frac end as dtl_qty_pcs,
-                        case when trjd_flagtax1 = 'Y' and trjd_create_by in ('IDM', 'OMI', 'BKL') then trjd_nominalamt * 11.1 / 10 else trjd_nominalamt end as dtl_gross,
-                        case when trjd_divisioncode = '5' and substr(trjd_division, 1, 2) = '39' then case when 'Y' = 'Y' then trjd_nominalamt end else case when coalesce(tko_kodesbu, 'z') in ('O', 'I') then case when tko_tipeomi in ('HE', 'HG') then trjd_nominalamt - ( case when trjd_flagtax1 = 'Y' and coalesce(trjd_flagtax2, 'z') in ('Y', 'z') and coalesce(prd_kodetag, 'zz') <> 'Q' then (trjd_nominalamt - (trjd_nominalamt / (1 + (coalesce(prd_ppn, 10) / 100)))) else 0 end ) else trjd_nominalamt end else trjd_nominalamt - ( case when substr(trjd_create_by, 1, 2) = 'EX' then 0 else case when trjd_flagtax1 = 'Y' and coalesce(trjd_flagtax2, 'z') in ('Y', 'z') and coalesce(prd_kodetag, 'zz') <> 'Q' then (trjd_nominalamt - (trjd_nominalamt / (1 + (coalesce(prd_ppn, 10) / 100)))) else 0 end end ) end end as dtl_netto,
-                        case when trjd_divisioncode = '5' and substr(trjd_division, 1, 2) = '39' then case when 'Y' = 'Y' then trjd_nominalamt - ( case when prd_markupstandard is null then (5 * trjd_nominalamt) / 100 else (prd_markupstandard * trjd_nominalamt) / 100 end ) end else (trjd_quantity / case when prd_unit = 'KG' then 1000 else 1 end) * trjd_baseprice end as dtl_hpp
-                      from 
-                        tbtr_jualdetail
-                        left join tbmaster_prodmast on trjd_prdcd = prd_prdcd
-                        left join tbmaster_tokoigr on trjd_cus_kodemember = tko_kodecustomer
-                        left join tbmaster_customer on trjd_cus_kodemember = cus_kodemember
-                        left join tbmaster_customercrm on trjd_cus_kodemember = crm_kodemember
-                        left join tbmaster_divisi on trjd_division = div_kodedivisi
-                        left join tbmaster_departement on substr(trjd_division, 1, 2) = dep_kodedepartement
-                        left join tbmaster_kategori  on trjd_division = kat_kodedepartement || kat_kodekategori)sls left join
-                        (select distinct m.hgb_prdcd hgb_prdcd, m.hgb_kodesupplier, s.sup_namasupplier
-                    from tbmaster_hargabeli m left join tbmaster_supplier s on m.hgb_kodesupplier = s.sup_kodesupplier
-                    where m.hgb_tipe = '2' and m.hgb_recordid is null)gb on dtl_prdcd_ctn=hgb_prdcd) as detailstruk
+                    dtl_tanggal, Ekspedisi, COUNT(DISTINCT dtl_cusno) AS member, count(obi_nopb) jumlah_pb, round(sum(gross),0) gross, round(sum(netto),0) netto, round(sum(margin),0) margin, round(((sum(margin)) / (sum(netto)))*100,2) prsnt, coalesce(sum(ongkir),0) ongkir, round((sum(margin)) - coalesce(sum(ongkir),0)) margin_afs, round((round((sum(margin)) - coalesce(sum(ongkir),0))) / (sum(netto))*100,2) prsnt_mrgnt
+                    from (select to_char(dtl_tanggal,'dd-mm-yy') dtl_tanggal, obi_nopb, dtl_cusno, Ekspedisi, sum(dtl_gross) gross, sum(dtl_netto) netto, sum(dtl_margin) margin
+                    from (SELECT distinct dtl_outlet, dtl_suboutlet, dtl_cusno, dtl_namamember, dtl_struk_PB, obi_nopb, dtl_tanggal, dtl_struk, dtl_prdcd_ctn, dtl_qty_pcs, dtl_gross, dtl_netto, dtl_margin, ekspedisi, TIPE_BAYAR
+                    FROM (SELECT distinct * FROM (select distinct * from (select distinct * from (select distinct dtl_rtype, dtl_tanggal, dtl_jam, dtl_struk, dtl_stat, dtl_kasir, dtl_no_struk, dtl_seqno, dtl_prdcd_ctn, dtl_prdcd, dtl_nama_barang, dtl_unit, dtl_frac, dtl_tag, dtl_bkp, dtl_qty_pcs, dtl_qty, dtl_harga_jual, dtl_diskon, case when dtl_rtype='S' then dtl_gross else dtl_gross * -1 end as dtl_gross, case when dtl_rtype='R' then (dtl_netto * -1) else dtl_netto end as dtl_netto, case when dtl_rtype='R' then (dtl_hpp * -1) else dtl_hpp end as dtl_hpp, case when dtl_rtype='S' then dtl_netto - dtl_hpp else (dtl_netto - dtl_hpp) * -1 end as dtl_margin, dtl_k_div, dtl_nama_div, dtl_k_dept, dtl_nama_dept, dtl_k_katb, dtl_nama_katb, dtl_cusno, dtl_namamember, dtl_memberkhusus, dtl_outlet, dtl_suboutlet, dtl_kategori, dtl_sub_kategori, dtl_tipemember, dtl_group_member, hgb_kodesupplier as dtl_kodesupplier, sup_namasupplier as dtl_namasupplier
+                    from ( select  distinct date_trunc('day', trjd_transactiondate) as dtl_tanggal, to_char(trjd_transactiondate, 'hh24:mi:ss') as dtl_jam, to_char(trjd_transactiondate, 'yyyymmdd') ||trjd_cashierstation|| trjd_create_by || trjd_transactionno || trjd_transactiontype as dtl_struk, trjd_cashierstation as dtl_stat, trjd_create_by as dtl_kasir, trjd_transactionno as dtl_no_struk, substr(trjd_prdcd, 1, 6) || '0' as dtl_prdcd_ctn, trjd_prdcd as dtl_prdcd, prd_deskripsipanjang as dtl_nama_barang, prd_unit as dtl_unit, prd_frac as dtl_frac, coalesce(prd_kodetag, ' ') as dtl_tag, trjd_flagtax1 as dtl_bkp, trjd_transactiontype as dtl_rtype, trim(trjd_divisioncode) as dtl_k_div, div_namadivisi as dtl_nama_div, substr(trjd_division, 1, 2) as dtl_k_dept, dep_namadepartement as dtl_nama_dept, substr(trjd_division, 3, 2) as dtl_k_katb, kat_namakategori as dtl_nama_katb, trjd_cus_kodemember as dtl_cusno, cus_namamember as dtl_namamember, cus_flagmemberkhusus as dtl_memberkhusus, cus_kodeoutlet as dtl_outlet, upper(cus_kodesuboutlet) as dtl_suboutlet, crm_kategori as dtl_kategori, crm_subkategori as dtl_sub_kategori, trjd_quantity as dtl_qty, trjd_unitprice as dtl_harga_jual, trjd_discount as dtl_diskon, trjd_seqno as dtl_seqno, case when cus_jenismember = 'T' then 'TMI' when cus_flagmemberkhusus = 'Y' then 'KHUSUS' when trjd_create_by in ('IDM', 'ID1', 'ID2') then 'IDM' when trjd_create_by in ('OMI', 'BKL') then 'OMI' else 'REGULER' end as dtl_tipemember, case when cus_flagmemberkhusus = 'Y' then 'GROUP_1_KHUSUS' when trjd_create_by = 'IDM' then 'GROUP_2_IDM' when trjd_create_by in ('OMI', 'BKL') then 'GROUP_3_OMI' when cus_flagmemberkhusus is null and cus_kodeoutlet = '6' then 'GROUP_4_END_USER' else 'GROUP_5_OTHERS' end as dtl_group_member, case when prd_unit = 'KG' and prd_frac = 1000 then trjd_quantity else trjd_quantity * prd_frac end as dtl_qty_pcs, case when trjd_flagtax1 = 'Y' and trjd_create_by in ('IDM', 'OMI', 'BKL') then trjd_nominalamt * 11.1 / 10 else trjd_nominalamt end as dtl_gross, case when trjd_divisioncode = '5' and substr(trjd_division, 1, 2) = '39' then case when 'Y' = 'Y' then trjd_nominalamt end else case when coalesce(tko_kodesbu, 'z') in ('O', 'I') then case when tko_tipeomi in ('HE', 'HG') then trjd_nominalamt - ( case when trjd_flagtax1 = 'Y' and coalesce(trjd_flagtax2, 'z') in ('Y', 'z') and coalesce(prd_kodetag, 'zz') <> 'Q' then (trjd_nominalamt - (trjd_nominalamt / (1 + (coalesce(prd_ppn, 10) / 100)))) else 0 end ) else trjd_nominalamt end else trjd_nominalamt - ( case when substr(trjd_create_by, 1, 2) = 'EX' then 0 else case when trjd_flagtax1 = 'Y' and coalesce(trjd_flagtax2, 'z') in ('Y', 'z') and coalesce(prd_kodetag, 'zz') <> 'Q' then (trjd_nominalamt - (trjd_nominalamt / (1 + (coalesce(prd_ppn, 10) / 100)))) else 0 end end ) end end as dtl_netto, case when trjd_divisioncode = '5' and substr(trjd_division, 1, 2) = '39' then case when 'Y' = 'Y' then trjd_nominalamt - ( case when prd_markupstandard is null then (5 * trjd_nominalamt) / 100 else (prd_markupstandard * trjd_nominalamt) / 100 end ) end else (trjd_quantity / case when prd_unit = 'KG' then 1000 else 1 end) * trjd_baseprice end as dtl_hpp
+                    from  tbtr_jualdetail left join tbmaster_prodmast on trjd_prdcd = prd_prdcd left join tbmaster_tokoigr on trjd_cus_kodemember = tko_kodecustomer left join tbmaster_customer on trjd_cus_kodemember = cus_kodemember left join tbmaster_customercrm on trjd_cus_kodemember = crm_kodemember left join tbmaster_divisi on trjd_division = div_kodedivisi left join tbmaster_departement on substr(trjd_division, 1, 2) = dep_kodedepartement left join tbmaster_kategori  on trjd_division = kat_kodedepartement || kat_kodekategori)sls left join
+                    (select distinct m.hgb_prdcd hgb_prdcd, m.hgb_kodesupplier, s.sup_namasupplier from tbmaster_hargabeli m left join tbmaster_supplier s on m.hgb_kodesupplier = s.sup_kodesupplier where m.hgb_tipe = '2' and m.hgb_recordid is null)gb on dtl_prdcd_ctn=hgb_prdcd) as detailstruk
                     LEFT JOIN(SELECT distinct NON_PRDCD FROM TBMASTER_PLUNONPROMO) as PLU_NON ON dtl_prdcd_ctn = NON_PRDCD)VSSQ1
-                    LEFT JOIN
-                    ( SELECT distinct jh_cus_kodemember, DATE_TRUNC('day', MIN(jh_transactiondate)) AS dtl_belanja_pertama, DATE_TRUNC('day', MAX(jh_transactiondate)) AS dtl_belanja_terakhir
-                                            FROM tbtr_jualheader GROUP BY jh_cus_kodemember
-                                        ) AS akt ON dtl_cusno = akt.jh_cus_kodemember) as sq1
-                    LEFT JOIN
-                    (SELECT distinct DTL_STRUK_PB, OBI_NOPB, Ekspedisi, TIPE_BAYAR
-                    FROM                       
-                    (SELECT distinct To_char(obi_tglstruk, 'yyyymmdd') obi_tglstruk, obi_nostruk, obi_kdstation, CASE WHEN obi_tipebayar ='COD' THEN 'COD' ELSE 'TUNAI' END TIPE_BAYAR, CASE WHEN obi_kdekspedisi ='Ambil di Stock Point Indogrosir' then 'AT' Else 'Kirim' end Ekspedisi, obi_nopb, OBI_EKSPEDISI FROM TBTR_OBI_H) AS OBIH
-                    LEFT JOIN
-                    (SELECT distinct To_char(trjd_transactiondate, 'yyyymmdd') || trjd_cashierstation ||trjd_create_by ||trjd_transactionno ||trjd_transactiontype AS dtl_struk_PB, To_char(trjd_transactiondate, 'yyyymmdd') trjd_transactiondate, trjd_cashierstation, trjd_transactionno FROM TBTR_JUALDETAIL) JDTL 
+                    LEFT JOIN ( SELECT distinct jh_cus_kodemember, DATE_TRUNC('day', MIN(jh_transactiondate)) AS dtl_belanja_pertama, DATE_TRUNC('day', MAX(jh_transactiondate)) AS dtl_belanja_terakhir FROM tbtr_jualheader GROUP BY jh_cus_kodemember ) AS akt ON dtl_cusno = akt.jh_cus_kodemember) as sq1
+                    LEFT JOIN (SELECT distinct DTL_STRUK_PB, OBI_NOPB, Ekspedisi, TIPE_BAYAR
+                    FROM (SELECT distinct To_char(obi_tglstruk, 'yyyymmdd') obi_tglstruk, obi_nostruk, obi_kdstation, CASE WHEN obi_tipebayar ='COD' THEN 'COD' ELSE 'TUNAI' END TIPE_BAYAR, CASE WHEN obi_kdekspedisi ='Ambil di Stock Point Indogrosir' then 'AT' Else 'Kirim' end Ekspedisi, obi_nopb, OBI_EKSPEDISI FROM TBTR_OBI_H) AS OBIH
+                    LEFT JOIN (SELECT distinct To_char(trjd_transactiondate, 'yyyymmdd') || trjd_cashierstation ||trjd_create_by ||trjd_transactionno ||trjd_transactiontype AS dtl_struk_PB, To_char(trjd_transactiondate, 'yyyymmdd') trjd_transactiondate, trjd_cashierstation, trjd_transactionno FROM TBTR_JUALDETAIL) JDTL 
                         ON OBI_TGLSTRUK = trjd_transactiondate AND OBI_NOSTRUK = trjd_transactionno AND OBI_KDSTATION = trjd_cashierstation) AS PBH
-                        ON dtl_struk = dtl_struk_PB) as vds
-                    WHERE
-                        dtl_tanggal::date = current_date) as vds1 
-                    group by dtl_tanggal,obi_nopb,dtl_cusno,Ekspedisi) as vds2
-                    left join
-                    (select to_char(obi_tglstruk,'ddmmyyyy') tgl, obi_tglpb, obi_nopb nopb, obi_trxid trx, round(awi_cost - obi_ekspedisi)  ongkir
-                    from (SELECT obi_nopb, obi_tglpb, obi_tglstruk, obi_ekspedisi, obi_trxid FROM TBTR_OBI_H WHERE OBI_RECID='6' AND OBI_KDEKSPEDISI NOT LIKE 'Ambil%' and obi_nostruk is not null and obi_trxid is not null) as obi_h
-                    left join (select awi_nopb, awi_noorder, awi_tglorder, awi_cost from tbtr_awb_ipp ) as ipp on obi_nopb = awi_nopb and obi_trxid = awi_noorder 
-                    where obi_tglstruk::date = current_date) as ipp on obi_nopb = nopb
-                    group by dtl_tanggal,Ekspedisi
+                        ON dtl_struk = dtl_struk_PB) as vds WHERE dtl_tanggal::date = current_date) as vds1 group by dtl_tanggal,obi_nopb,dtl_cusno,Ekspedisi) as vds2 left join (select to_char(obi_tglstruk,'ddmmyyyy') tgl, obi_tglpb, obi_nopb nopb, obi_trxid trx, round(awi_cost - obi_ekspedisi)  ongkir from (SELECT obi_nopb, obi_tglpb, obi_tglstruk, obi_ekspedisi, obi_trxid FROM TBTR_OBI_H WHERE OBI_RECID='6' AND OBI_KDEKSPEDISI NOT LIKE 'Ambil%' and obi_nostruk is not null and obi_trxid is not null) as obi_h left join (select awi_nopb, awi_noorder, awi_tglorder, awi_cost from tbtr_awb_ipp ) as ipp on obi_nopb = awi_nopb and obi_trxid = awi_noorder where obi_tglstruk::date = current_date) as ipp on obi_nopb = nopb group by dtl_tanggal,Ekspedisi
             `;
 
-            // Query 2: Rekap Tipe Pay
             const qTipePay = `
                 select 
-                    dtl_tanggal,
-                    TIPE_BAYAR,
-                    COUNT(DISTINCT dtl_cusno) AS member,
-                    count(obi_nopb) jumlah_pb,
-                    round(sum(gross),0) gross,
-                    round(sum(netto),0) netto,
-                    round(sum(margin),0) margin,
-                    round(((sum(margin)) / (sum(netto)))*100,2) prsnt,
-                    coalesce(sum(ongkir),0) ongkir,
-                    round((sum(margin)) - coalesce(sum(ongkir),0)) margin_afs,
-                    round((round((sum(margin)) - coalesce(sum(ongkir),0))) / (sum(netto))*100,2) prsnt_mrgnt
-                    from
-                    (select 
-                    to_char(dtl_tanggal,'dd-mm-yy') dtl_tanggal, obi_nopb, dtl_cusno, TIPE_BAYAR,
-                    sum(dtl_gross) gross, sum(dtl_netto) netto, sum(dtl_margin) margin
-                    from
-                    (SELECT distinct
-                        dtl_outlet, dtl_suboutlet, dtl_cusno, dtl_namamember, dtl_struk_PB, obi_nopb, dtl_tanggal, dtl_struk, dtl_prdcd_ctn, dtl_qty_pcs, dtl_gross, dtl_netto, dtl_margin, ekspedisi, TIPE_BAYAR
-                    FROM
-                    (SELECT distinct * FROM
-                    (select distinct * from
-                    (select distinct * from
-                    (select distinct
-                      dtl_rtype, dtl_tanggal, dtl_jam, dtl_struk, dtl_stat, dtl_kasir, dtl_no_struk, dtl_seqno, dtl_prdcd_ctn, dtl_prdcd, dtl_nama_barang, dtl_unit, dtl_frac, dtl_tag, dtl_bkp, dtl_qty_pcs, dtl_qty, dtl_harga_jual, dtl_diskon,
-                      case when dtl_rtype='S' then dtl_gross else dtl_gross * -1 end as dtl_gross,
-                      case when dtl_rtype='R' then (dtl_netto * -1) else dtl_netto end as dtl_netto,
-                      case when dtl_rtype='R' then (dtl_hpp * -1) else dtl_hpp end as dtl_hpp,
-                      case when dtl_rtype='S' then dtl_netto - dtl_hpp else (dtl_netto - dtl_hpp) * -1 end as dtl_margin,
-                      dtl_k_div, dtl_nama_div, dtl_k_dept, dtl_nama_dept, dtl_k_katb, dtl_nama_katb, dtl_cusno, dtl_namamember, dtl_memberkhusus, dtl_outlet, dtl_suboutlet, dtl_kategori, dtl_sub_kategori, dtl_tipemember, dtl_group_member,hgb_kodesupplier as dtl_kodesupplier, sup_namasupplier as dtl_namasupplier
-                    from (
-                      select  distinct
-                        date_trunc('day', trjd_transactiondate) as dtl_tanggal, to_char(trjd_transactiondate, 'hh24:mi:ss') as dtl_jam,
-                        to_char(trjd_transactiondate, 'yyyymmdd') ||trjd_cashierstation|| trjd_create_by || trjd_transactionno || trjd_transactiontype as dtl_struk,
-                        trjd_cashierstation as dtl_stat, trjd_create_by as dtl_kasir, trjd_transactionno as dtl_no_struk,
-                        substr(trjd_prdcd, 1, 6) || '0' as dtl_prdcd_ctn, trjd_prdcd as dtl_prdcd, prd_deskripsipanjang as dtl_nama_barang, prd_unit as dtl_unit, prd_frac as dtl_frac, coalesce(prd_kodetag, ' ') as dtl_tag, trjd_flagtax1 as dtl_bkp, trjd_transactiontype as dtl_rtype, trim(trjd_divisioncode) as dtl_k_div, div_namadivisi as dtl_nama_div, substr(trjd_division, 1, 2) as dtl_k_dept, dep_namadepartement as dtl_nama_dept, substr(trjd_division, 3, 2) as dtl_k_katb, kat_namakategori as dtl_nama_katb, trjd_cus_kodemember as dtl_cusno, cus_namamember as dtl_namamember, cus_flagmemberkhusus as dtl_memberkhusus, cus_kodeoutlet as dtl_outlet, upper(cus_kodesuboutlet) as dtl_suboutlet, crm_kategori as dtl_kategori, crm_subkategori as dtl_sub_kategori, trjd_quantity as dtl_qty, trjd_unitprice as dtl_harga_jual, trjd_discount as dtl_diskon, trjd_seqno as dtl_seqno,
-                        case when cus_jenismember = 'T' then 'TMI' when cus_flagmemberkhusus = 'Y' then 'KHUSUS' when trjd_create_by in ('IDM', 'ID1', 'ID2') then 'IDM' when trjd_create_by in ('OMI', 'BKL') then 'OMI' else 'REGULER' end as dtl_tipemember,
-                        case when cus_flagmemberkhusus = 'Y' then 'GROUP_1_KHUSUS' when trjd_create_by = 'IDM' then 'GROUP_2_IDM' when trjd_create_by in ('OMI', 'BKL') then 'GROUP_3_OMI' when cus_flagmemberkhusus is null and cus_kodeoutlet = '6' then 'GROUP_4_END_USER' else 'GROUP_5_OTHERS' end as dtl_group_member,
-                        case when prd_unit = 'KG' and prd_frac = 1000 then trjd_quantity else trjd_quantity * prd_frac end as dtl_qty_pcs,
-                        case when trjd_flagtax1 = 'Y' and trjd_create_by in ('IDM', 'OMI', 'BKL') then trjd_nominalamt * 11.1 / 10 else trjd_nominalamt end as dtl_gross,
-                        case when trjd_divisioncode = '5' and substr(trjd_division, 1, 2) = '39' then case when 'Y' = 'Y' then trjd_nominalamt end else case when coalesce(tko_kodesbu, 'z') in ('O', 'I') then case when tko_tipeomi in ('HE', 'HG') then trjd_nominalamt - ( case when trjd_flagtax1 = 'Y' and coalesce(trjd_flagtax2, 'z') in ('Y', 'z') and coalesce(prd_kodetag, 'zz') <> 'Q' then (trjd_nominalamt - (trjd_nominalamt / (1 + (coalesce(prd_ppn, 10) / 100)))) else 0 end ) else trjd_nominalamt end else trjd_nominalamt - ( case when substr(trjd_create_by, 1, 2) = 'EX' then 0 else case when trjd_flagtax1 = 'Y' and coalesce(trjd_flagtax2, 'z') in ('Y', 'z') and coalesce(prd_kodetag, 'zz') <> 'Q' then (trjd_nominalamt - (trjd_nominalamt / (1 + (coalesce(prd_ppn, 10) / 100)))) else 0 end end ) end end as dtl_netto,
-                        case when trjd_divisioncode = '5' and substr(trjd_division, 1, 2) = '39' then case when 'Y' = 'Y' then trjd_nominalamt - ( case when prd_markupstandard is null then (5 * trjd_nominalamt) / 100 else (prd_markupstandard * trjd_nominalamt) / 100 end ) end else (trjd_quantity / case when prd_unit = 'KG' then 1000 else 1 end) * trjd_baseprice end as dtl_hpp
-                      from 
-                        tbtr_jualdetail left join tbmaster_prodmast on trjd_prdcd = prd_prdcd left join tbmaster_tokoigr on trjd_cus_kodemember = tko_kodecustomer left join tbmaster_customer on trjd_cus_kodemember = cus_kodemember left join tbmaster_customercrm on trjd_cus_kodemember = crm_kodemember left join tbmaster_divisi on trjd_division = div_kodedivisi left join tbmaster_departement on substr(trjd_division, 1, 2) = dep_kodedepartement left join tbmaster_kategori  on trjd_division = kat_kodedepartement || kat_kodekategori)sls left join
-                        (select distinct m.hgb_prdcd hgb_prdcd, m.hgb_kodesupplier, s.sup_namasupplier from tbmaster_hargabeli m left join tbmaster_supplier s on m.hgb_kodesupplier = s.sup_kodesupplier where m.hgb_tipe = '2' and m.hgb_recordid is null)gb on dtl_prdcd_ctn=hgb_prdcd) as detailstruk
+                    dtl_tanggal, TIPE_BAYAR, COUNT(DISTINCT dtl_cusno) AS member, count(obi_nopb) jumlah_pb, round(sum(gross),0) gross, round(sum(netto),0) netto, round(sum(margin),0) margin, round(((sum(margin)) / (sum(netto)))*100,2) prsnt, coalesce(sum(ongkir),0) ongkir, round((sum(margin)) - coalesce(sum(ongkir),0)) margin_afs, round((round((sum(margin)) - coalesce(sum(ongkir),0))) / (sum(netto))*100,2) prsnt_mrgnt
+                    from (select to_char(dtl_tanggal,'dd-mm-yy') dtl_tanggal, obi_nopb, dtl_cusno, TIPE_BAYAR, sum(dtl_gross) gross, sum(dtl_netto) netto, sum(dtl_margin) margin
+                    from (SELECT distinct dtl_outlet, dtl_suboutlet, dtl_cusno, dtl_namamember, dtl_struk_PB, obi_nopb, dtl_tanggal, dtl_struk, dtl_prdcd_ctn, dtl_qty_pcs, dtl_gross, dtl_netto, dtl_margin, ekspedisi, TIPE_BAYAR
+                    FROM (SELECT distinct * FROM (select distinct * from (select distinct * from (select distinct dtl_rtype, dtl_tanggal, dtl_jam, dtl_struk, dtl_stat, dtl_kasir, dtl_no_struk, dtl_seqno, dtl_prdcd_ctn, dtl_prdcd, dtl_nama_barang, dtl_unit, dtl_frac, dtl_tag, dtl_bkp, dtl_qty_pcs, dtl_qty, dtl_harga_jual, dtl_diskon, case when dtl_rtype='S' then dtl_gross else dtl_gross * -1 end as dtl_gross, case when dtl_rtype='R' then (dtl_netto * -1) else dtl_netto end as dtl_netto, case when dtl_rtype='R' then (dtl_hpp * -1) else dtl_hpp end as dtl_hpp, case when dtl_rtype='S' then dtl_netto - dtl_hpp else (dtl_netto - dtl_hpp) * -1 end as dtl_margin, dtl_k_div, dtl_nama_div, dtl_k_dept, dtl_nama_dept, dtl_k_katb, dtl_nama_katb, dtl_cusno, dtl_namamember, dtl_memberkhusus, dtl_outlet, dtl_suboutlet, dtl_kategori, dtl_sub_kategori, dtl_tipemember, dtl_group_member,hgb_kodesupplier as dtl_kodesupplier, sup_namasupplier as dtl_namasupplier
+                    from ( select  distinct date_trunc('day', trjd_transactiondate) as dtl_tanggal, to_char(trjd_transactiondate, 'hh24:mi:ss') as dtl_jam, to_char(trjd_transactiondate, 'yyyymmdd') ||trjd_cashierstation|| trjd_create_by || trjd_transactionno || trjd_transactiontype as dtl_struk, trjd_cashierstation as dtl_stat, trjd_create_by as dtl_kasir, trjd_transactionno as dtl_no_struk, substr(trjd_prdcd, 1, 6) || '0' as dtl_prdcd_ctn, trjd_prdcd as dtl_prdcd, prd_deskripsipanjang as dtl_nama_barang, prd_unit as dtl_unit, prd_frac as dtl_frac, coalesce(prd_kodetag, ' ') as dtl_tag, trjd_flagtax1 as dtl_bkp, trjd_transactiontype as dtl_rtype, trim(trjd_divisioncode) as dtl_k_div, div_namadivisi as dtl_nama_div, substr(trjd_division, 1, 2) as dtl_k_dept, dep_namadepartement as dtl_nama_dept, substr(trjd_division, 3, 2) as dtl_k_katb, kat_namakategori as dtl_nama_katb, trjd_cus_kodemember as dtl_cusno, cus_namamember as dtl_namamember, cus_flagmemberkhusus as dtl_memberkhusus, cus_kodeoutlet as dtl_outlet, upper(cus_kodesuboutlet) as dtl_suboutlet, crm_kategori as dtl_kategori, crm_subkategori as dtl_sub_kategori, trjd_quantity as dtl_qty, trjd_unitprice as dtl_harga_jual, trjd_discount as dtl_diskon, trjd_seqno as dtl_seqno, case when cus_jenismember = 'T' then 'TMI' when cus_flagmemberkhusus = 'Y' then 'KHUSUS' when trjd_create_by in ('IDM', 'ID1', 'ID2') then 'IDM' when trjd_create_by in ('OMI', 'BKL') then 'OMI' else 'REGULER' end as dtl_tipemember, case when cus_flagmemberkhusus = 'Y' then 'GROUP_1_KHUSUS' when trjd_create_by = 'IDM' then 'GROUP_2_IDM' when trjd_create_by in ('OMI', 'BKL') then 'GROUP_3_OMI' when cus_flagmemberkhusus is null and cus_kodeoutlet = '6' then 'GROUP_4_END_USER' else 'GROUP_5_OTHERS' end as dtl_group_member, case when prd_unit = 'KG' and prd_frac = 1000 then trjd_quantity else trjd_quantity * prd_frac end as dtl_qty_pcs, case when trjd_flagtax1 = 'Y' and trjd_create_by in ('IDM', 'OMI', 'BKL') then trjd_nominalamt * 11.1 / 10 else trjd_nominalamt end as dtl_gross, case when trjd_divisioncode = '5' and substr(trjd_division, 1, 2) = '39' then case when 'Y' = 'Y' then trjd_nominalamt end else case when coalesce(tko_kodesbu, 'z') in ('O', 'I') then case when tko_tipeomi in ('HE', 'HG') then trjd_nominalamt - ( case when trjd_flagtax1 = 'Y' and coalesce(trjd_flagtax2, 'z') in ('Y', 'z') and coalesce(prd_kodetag, 'zz') <> 'Q' then (trjd_nominalamt - (trjd_nominalamt / (1 + (coalesce(prd_ppn, 10) / 100)))) else 0 end ) else trjd_nominalamt end else trjd_nominalamt - ( case when substr(trjd_create_by, 1, 2) = 'EX' then 0 else case when trjd_flagtax1 = 'Y' and coalesce(trjd_flagtax2, 'z') in ('Y', 'z') and coalesce(prd_kodetag, 'zz') <> 'Q' then (trjd_nominalamt - (trjd_nominalamt / (1 + (coalesce(prd_ppn, 10) / 100)))) else 0 end end ) end end as dtl_netto, case when trjd_divisioncode = '5' and substr(trjd_division, 1, 2) = '39' then case when 'Y' = 'Y' then trjd_nominalamt - ( case when prd_markupstandard is null then (5 * trjd_nominalamt) / 100 else (prd_markupstandard * trjd_nominalamt) / 100 end ) end else (trjd_quantity / case when prd_unit = 'KG' then 1000 else 1 end) * trjd_baseprice end as dtl_hpp
+                    from  tbtr_jualdetail left join tbmaster_prodmast on trjd_prdcd = prd_prdcd left join tbmaster_tokoigr on trjd_cus_kodemember = tko_kodecustomer left join tbmaster_customer on trjd_cus_kodemember = cus_kodemember left join tbmaster_customercrm on trjd_cus_kodemember = crm_kodemember left join tbmaster_divisi on trjd_division = div_kodedivisi left join tbmaster_departement on substr(trjd_division, 1, 2) = dep_kodedepartement left join tbmaster_kategori  on trjd_division = kat_kodedepartement || kat_kodekategori)sls left join
+                    (select distinct m.hgb_prdcd hgb_prdcd, m.hgb_kodesupplier, s.sup_namasupplier from tbmaster_hargabeli m left join tbmaster_supplier s on m.hgb_kodesupplier = s.sup_kodesupplier where m.hgb_tipe = '2' and m.hgb_recordid is null)gb on dtl_prdcd_ctn=hgb_prdcd) as detailstruk
                     LEFT JOIN(SELECT distinct NON_PRDCD FROM TBMASTER_PLUNONPROMO) as PLU_NON ON dtl_prdcd_ctn = NON_PRDCD)VSSQ1
-                    LEFT JOIN
-                    ( SELECT distinct jh_cus_kodemember, DATE_TRUNC('day', MIN(jh_transactiondate)) AS dtl_belanja_pertama, DATE_TRUNC('day', MAX(jh_transactiondate)) AS dtl_belanja_terakhir FROM tbtr_jualheader GROUP BY jh_cus_kodemember ) AS akt ON dtl_cusno = akt.jh_cus_kodemember) as sq1
-                    LEFT JOIN
-                    (SELECT distinct DTL_STRUK_PB, OBI_NOPB, Ekspedisi, TIPE_BAYAR
-                    FROM                       
-                    (SELECT distinct To_char(obi_tglstruk, 'yyyymmdd') obi_tglstruk, obi_nostruk, obi_kdstation, CASE WHEN obi_tipebayar ='COD' THEN 'COD' ELSE 'TUNAI' END TIPE_BAYAR, CASE WHEN obi_kdekspedisi ='Ambil di Stock Point Indogrosir' then 'AT' Else 'Kirim' end Ekspedisi, obi_nopb, OBI_EKSPEDISI FROM TBTR_OBI_H) AS OBIH
-                    LEFT JOIN
-                    (SELECT distinct To_char(trjd_transactiondate, 'yyyymmdd') || trjd_cashierstation ||trjd_create_by ||trjd_transactionno ||trjd_transactiontype AS dtl_struk_PB, To_char(trjd_transactiondate, 'yyyymmdd') trjd_transactiondate, trjd_cashierstation, trjd_transactionno FROM TBTR_JUALDETAIL) JDTL 
+                    LEFT JOIN ( SELECT distinct jh_cus_kodemember, DATE_TRUNC('day', MIN(jh_transactiondate)) AS dtl_belanja_pertama, DATE_TRUNC('day', MAX(jh_transactiondate)) AS dtl_belanja_terakhir FROM tbtr_jualheader GROUP BY jh_cus_kodemember ) AS akt ON dtl_cusno = akt.jh_cus_kodemember) as sq1
+                    LEFT JOIN (SELECT distinct DTL_STRUK_PB, OBI_NOPB, Ekspedisi, TIPE_BAYAR
+                    FROM (SELECT distinct To_char(obi_tglstruk, 'yyyymmdd') obi_tglstruk, obi_nostruk, obi_kdstation, CASE WHEN obi_tipebayar ='COD' THEN 'COD' ELSE 'TUNAI' END TIPE_BAYAR, CASE WHEN obi_kdekspedisi ='Ambil di Stock Point Indogrosir' then 'AT' Else 'Kirim' end Ekspedisi, obi_nopb, OBI_EKSPEDISI FROM TBTR_OBI_H) AS OBIH
+                    LEFT JOIN (SELECT distinct To_char(trjd_transactiondate, 'yyyymmdd') || trjd_cashierstation ||trjd_create_by ||trjd_transactionno ||trjd_transactiontype AS dtl_struk_PB, To_char(trjd_transactiondate, 'yyyymmdd') trjd_transactiondate, trjd_cashierstation, trjd_transactionno FROM TBTR_JUALDETAIL) JDTL 
                         ON OBI_TGLSTRUK = trjd_transactiondate AND OBI_NOSTRUK = trjd_transactionno AND OBI_KDSTATION = trjd_cashierstation) AS PBH
-                        ON dtl_struk = dtl_struk_PB) as vds
-                    WHERE
-                        dtl_tanggal::date = current_date) as vds1 
-                    group by dtl_tanggal,obi_nopb,dtl_cusno,TIPE_BAYAR) as vds2
-                    left join
-                    (select to_char(obi_tglstruk,'ddmmyyyy') tgl, obi_tglpb, obi_nopb nopb, obi_trxid trx, round(awi_cost - obi_ekspedisi)  ongkir
-                    from (SELECT obi_nopb, obi_tglpb, obi_tglstruk, obi_ekspedisi, obi_trxid FROM TBTR_OBI_H WHERE OBI_RECID='6' AND OBI_KDEKSPEDISI NOT LIKE 'Ambil%' and obi_nostruk is not null and obi_trxid is not null) as obi_h
-                    left join (select awi_nopb, awi_noorder, awi_tglorder, awi_cost from tbtr_awb_ipp ) as ipp on obi_nopb = awi_nopb and obi_trxid = awi_noorder 
-                    where obi_tglstruk::date = current_date) as ipp on obi_nopb = nopb
-                    group by dtl_tanggal,TIPE_BAYAR
+                        ON dtl_struk = dtl_struk_PB) as vds WHERE dtl_tanggal::date = current_date) as vds1 group by dtl_tanggal,obi_nopb,dtl_cusno,TIPE_BAYAR) as vds2 left join (select to_char(obi_tglstruk,'ddmmyyyy') tgl, obi_tglpb, obi_nopb nopb, obi_trxid trx, round(awi_cost - obi_ekspedisi)  ongkir from (SELECT obi_nopb, obi_tglpb, obi_tglstruk, obi_ekspedisi, obi_trxid FROM TBTR_OBI_H WHERE OBI_RECID='6' AND OBI_KDEKSPEDISI NOT LIKE 'Ambil%' and obi_nostruk is not null and obi_trxid is not null) as obi_h left join (select awi_nopb, awi_noorder, awi_tglorder, awi_cost from tbtr_awb_ipp ) as ipp on obi_nopb = awi_nopb and obi_trxid = awi_noorder where obi_tglstruk::date = current_date) as ipp on obi_nopb = nopb group by dtl_tanggal,TIPE_BAYAR
             `;
 
-            // Query 3: Rekap SPI Total
             const qSpiTotal = `
                 SELECT 
                     DTL_TANGGAL, MEMBER, JUMLAH_PB, ITEM_MIX, GROSS, NETTO, MARGIN,
@@ -665,7 +588,7 @@ _Data Real-time_
                                 ) as sq1
                                 LEFT JOIN (
                                     SELECT distinct DTL_STRUK_PB, OBI_NOPB, Ekspedisi, TIPE_BAYAR
-                                    FROM                       
+                                    FROM                        
                                     ( SELECT distinct To_char(obi_tglstruk, 'yyyymmdd') obi_tglstruk, obi_nostruk, obi_kdstation, CASE WHEN obi_tipebayar ='COD' THEN 'COD' ELSE 'TUNAI' END TIPE_BAYAR, CASE WHEN obi_kdekspedisi ='Ambil di Stock Point Indogrosir' then 'AT' Else 'Kirim' end Ekspedisi, obi_nopb, OBI_EKSPEDISI FROM TBTR_OBI_H ) AS OBIH
                                     LEFT JOIN ( SELECT distinct To_char(trjd_transactiondate, 'yyyymmdd') || trjd_cashierstation ||trjd_create_by ||trjd_transactionno ||trjd_transactiontype AS dtl_struk_PB, To_char(trjd_transactiondate, 'yyyymmdd') trjd_transactiondate, trjd_cashierstation, trjd_transactionno FROM TBTR_JUALDETAIL ) JDTL 
                                     ON OBI_TGLSTRUK = trjd_transactiondate AND OBI_NOSTRUK = trjd_transactionno AND OBI_KDSTATION = trjd_cashierstation
@@ -698,7 +621,6 @@ _Data Real-time_
                 ) H3 ON H1.DTL_TANGGAL = H3.TANGGAL
             `;
 
-            // Eksekusi ketiga query sekaligus
             const [resEks, resPay, resTotal] = await Promise.all([
                 db.query(qEkspedisi),
                 db.query(qTipePay),
@@ -709,14 +631,12 @@ _Data Real-time_
                 weekday: 'long', year: 'numeric', month: 'long', day: 'numeric'
             });
 
-            // Format Rekap Total
             let totalStr = "Tidak ada data.";
             if (resTotal.rows.length > 0) {
                 const rt = resTotal.rows[0];
                 totalStr = `*Total Member:* ${formatAngka(rt.member)}\n*Total PB:* ${formatAngka(rt.jumlah_pb)}\n*Item Mix:* ${formatAngka(rt.item_mix)}\n*Gross:* ${formatRupiah(rt.gross)}\n*Netto:* ${formatRupiah(rt.netto)}\n*Margin:* ${formatRupiah(rt.margin)} (${rt.prsnt}%)\n*Ongkir:* ${formatRupiah(rt.ongkir)}\n*Margin in Ongkir:* ${formatRupiah(rt.margin_afs)} (${rt.prsnt_mrgnt}%)`;
             }
 
-            // Format Rekap Tipe Pay
             let payStr = "";
             if (resPay.rows.length > 0) {
                 resPay.rows.forEach(r => {
@@ -724,7 +644,6 @@ _Data Real-time_
                 });
             } else { payStr = "Tidak ada data.\n"; }
 
-            // Format Rekap Ekspedisi
             let eksStr = "";
             if (resEks.rows.length > 0) {
                 resEks.rows.forEach(r => {
@@ -732,7 +651,6 @@ _Data Real-time_
                 });
             } else { eksStr = "Tidak ada data.\n"; }
 
-            // Pesan Balasan
             const replyMsg = `
 📊 *REKAP SALES SPI HARI INI*
 📅 ${today}
@@ -752,13 +670,13 @@ _Data diambil real-time dari server._
             msg.reply('❌ Terjadi kesalahan saat menarik data Rekap SPI. Pastikan database aktif dan query benar.');
         }
     }
+
     // --- 5. FITUR REKAP SALES SPI (BULAN BERJALAN) ---
     else if (pesan === '.spibulan' || pesan === '.rekapspibulan') {
         console.log(`User ${msg.from} meminta laporan Rekap SPI Bulan Berjalan.`);
         msg.reply('⏳ Sedang menarik akumulasi data rekap SPI SATU BULAN. Mohon tunggu, proses ini mungkin agak lama...');
 
         try {
-            // Query 1: Rekap Ekspedisi (Bulan)
             const qEkspedisiBln = `
                 select Ekspedisi, COUNT(DISTINCT dtl_cusno) AS member, count(obi_nopb) jumlah_pb, round(sum(gross),0) gross, round(sum(netto),0) netto, round(sum(margin),0) margin, round(((sum(margin)) / nullif(sum(netto),0))*100,2) prsnt, coalesce(sum(ongkir),0) ongkir, round((sum(margin)) - coalesce(sum(ongkir),0)) margin_afs, round((round((sum(margin)) - coalesce(sum(ongkir),0))) / nullif(sum(netto),0)*100,2) prsnt_mrgnt
                 from (select obi_nopb, dtl_cusno, Ekspedisi, sum(dtl_gross) gross, sum(dtl_netto) netto, sum(dtl_margin) margin
@@ -768,7 +686,6 @@ _Data diambil real-time dari server._
                 from tbtr_jualdetail left join tbmaster_prodmast on trjd_prdcd = prd_prdcd left join tbmaster_tokoigr on trjd_cus_kodemember = tko_kodecustomer left join tbmaster_customer on trjd_cus_kodemember = cus_kodemember left join tbmaster_customercrm on trjd_cus_kodemember = crm_kodemember left join tbmaster_divisi on trjd_division = div_kodedivisi left join tbmaster_departement on substr(trjd_division, 1, 2) = dep_kodedepartement left join tbmaster_kategori on trjd_division = kat_kodedepartement || kat_kodekategori)sls left join (select distinct m.hgb_prdcd hgb_prdcd, m.hgb_kodesupplier, s.sup_namasupplier from tbmaster_hargabeli m left join tbmaster_supplier s on m.hgb_kodesupplier = s.sup_kodesupplier where m.hgb_tipe = '2' and m.hgb_recordid is null)gb on dtl_prdcd_ctn=hgb_prdcd) as detailstruk LEFT JOIN(SELECT distinct NON_PRDCD FROM TBMASTER_PLUNONPROMO) as PLU_NON ON dtl_prdcd_ctn = NON_PRDCD)VSSQ1 LEFT JOIN ( SELECT distinct jh_cus_kodemember, DATE_TRUNC('day', MIN(jh_transactiondate)) AS dtl_belanja_pertama, DATE_TRUNC('day', MAX(jh_transactiondate)) AS dtl_belanja_terakhir FROM tbtr_jualheader GROUP BY jh_cus_kodemember ) AS akt ON dtl_cusno = akt.jh_cus_kodemember) as sq1 LEFT JOIN (SELECT distinct DTL_STRUK_PB, OBI_NOPB, Ekspedisi, TIPE_BAYAR FROM (SELECT distinct To_char(obi_tglstruk, 'yyyymmdd') obi_tglstruk, obi_nostruk, obi_kdstation, CASE WHEN obi_tipebayar ='COD' THEN 'COD' ELSE 'TUNAI' END TIPE_BAYAR, CASE WHEN obi_kdekspedisi ='Ambil di Stock Point Indogrosir' then 'AT' Else 'Kirim' end Ekspedisi, obi_nopb, OBI_EKSPEDISI FROM TBTR_OBI_H) AS OBIH LEFT JOIN (SELECT distinct To_char(trjd_transactiondate, 'yyyymmdd') || trjd_cashierstation ||trjd_create_by ||trjd_transactionno ||trjd_transactiontype AS dtl_struk_PB, To_char(trjd_transactiondate, 'yyyymmdd') trjd_transactiondate, trjd_cashierstation, trjd_transactionno FROM TBTR_JUALDETAIL) JDTL ON OBI_TGLSTRUK = trjd_transactiondate AND OBI_NOSTRUK = trjd_transactionno AND OBI_KDSTATION = trjd_cashierstation) AS PBH ON dtl_struk = dtl_struk_PB) as vds WHERE dtl_tanggal::date BETWEEN date_trunc('month', current_date)::date AND current_date) as vds1 group by obi_nopb,dtl_cusno,Ekspedisi) as vds2 left join (select obi_nopb nopb, obi_trxid trx, round(awi_cost - obi_ekspedisi) ongkir from (SELECT obi_nopb, obi_tglpb, obi_tglstruk, obi_ekspedisi, obi_trxid FROM TBTR_OBI_H WHERE OBI_RECID='6' AND OBI_KDEKSPEDISI NOT LIKE 'Ambil%' and obi_nostruk is not null and obi_trxid is not null) as obi_h left join (select awi_nopb, awi_noorder, awi_tglorder, awi_cost from tbtr_awb_ipp ) as ipp on obi_nopb = awi_nopb and obi_trxid = awi_noorder where obi_tglstruk::date BETWEEN date_trunc('month', current_date)::date AND current_date) as ipp on obi_nopb = nopb group by Ekspedisi
             `;
 
-            // Query 2: Rekap Tipe Pay (Bulan)
             const qTipePayBln = `
                 select TIPE_BAYAR, COUNT(DISTINCT dtl_cusno) AS member, count(obi_nopb) jumlah_pb, round(sum(gross),0) gross, round(sum(netto),0) netto, round(sum(margin),0) margin, round(((sum(margin)) / nullif(sum(netto),0))*100,2) prsnt, coalesce(sum(ongkir),0) ongkir, round((sum(margin)) - coalesce(sum(ongkir),0)) margin_afs, round((round((sum(margin)) - coalesce(sum(ongkir),0))) / nullif(sum(netto),0)*100,2) prsnt_mrgnt
                 from (select obi_nopb, dtl_cusno, TIPE_BAYAR, sum(dtl_gross) gross, sum(dtl_netto) netto, sum(dtl_margin) margin
@@ -778,7 +695,6 @@ _Data diambil real-time dari server._
                 from tbtr_jualdetail left join tbmaster_prodmast on trjd_prdcd = prd_prdcd left join tbmaster_tokoigr on trjd_cus_kodemember = tko_kodecustomer left join tbmaster_customer on trjd_cus_kodemember = cus_kodemember left join tbmaster_customercrm on trjd_cus_kodemember = crm_kodemember left join tbmaster_divisi on trjd_division = div_kodedivisi left join tbmaster_departement on substr(trjd_division, 1, 2) = dep_kodedepartement left join tbmaster_kategori on trjd_division = kat_kodedepartement || kat_kodekategori)sls left join (select distinct m.hgb_prdcd hgb_prdcd, m.hgb_kodesupplier, s.sup_namasupplier from tbmaster_hargabeli m left join tbmaster_supplier s on m.hgb_kodesupplier = s.sup_kodesupplier where m.hgb_tipe = '2' and m.hgb_recordid is null)gb on dtl_prdcd_ctn=hgb_prdcd) as detailstruk LEFT JOIN(SELECT distinct NON_PRDCD FROM TBMASTER_PLUNONPROMO) as PLU_NON ON dtl_prdcd_ctn = NON_PRDCD)VSSQ1 LEFT JOIN ( SELECT distinct jh_cus_kodemember, DATE_TRUNC('day', MIN(jh_transactiondate)) AS dtl_belanja_pertama, DATE_TRUNC('day', MAX(jh_transactiondate)) AS dtl_belanja_terakhir FROM tbtr_jualheader GROUP BY jh_cus_kodemember ) AS akt ON dtl_cusno = akt.jh_cus_kodemember) as sq1 LEFT JOIN (SELECT distinct DTL_STRUK_PB, OBI_NOPB, Ekspedisi, TIPE_BAYAR FROM (SELECT distinct To_char(obi_tglstruk, 'yyyymmdd') obi_tglstruk, obi_nostruk, obi_kdstation, CASE WHEN obi_tipebayar ='COD' THEN 'COD' ELSE 'TUNAI' END TIPE_BAYAR, CASE WHEN obi_kdekspedisi ='Ambil di Stock Point Indogrosir' then 'AT' Else 'Kirim' end Ekspedisi, obi_nopb, OBI_EKSPEDISI FROM TBTR_OBI_H) AS OBIH LEFT JOIN (SELECT distinct To_char(trjd_transactiondate, 'yyyymmdd') || trjd_cashierstation ||trjd_create_by ||trjd_transactionno ||trjd_transactiontype AS dtl_struk_PB, To_char(trjd_transactiondate, 'yyyymmdd') trjd_transactiondate, trjd_cashierstation, trjd_transactionno FROM TBTR_JUALDETAIL) JDTL ON OBI_TGLSTRUK = trjd_transactiondate AND OBI_NOSTRUK = trjd_transactionno AND OBI_KDSTATION = trjd_cashierstation) AS PBH ON dtl_struk = dtl_struk_PB) as vds WHERE dtl_tanggal::date BETWEEN date_trunc('month', current_date)::date AND current_date) as vds1 group by obi_nopb,dtl_cusno,TIPE_BAYAR) as vds2 left join (select obi_nopb nopb, obi_trxid trx, round(awi_cost - obi_ekspedisi) ongkir from (SELECT obi_nopb, obi_tglpb, obi_tglstruk, obi_ekspedisi, obi_trxid FROM TBTR_OBI_H WHERE OBI_RECID='6' AND OBI_KDEKSPEDISI NOT LIKE 'Ambil%' and obi_nostruk is not null and obi_trxid is not null) as obi_h left join (select awi_nopb, awi_noorder, awi_tglorder, awi_cost from tbtr_awb_ipp ) as ipp on obi_nopb = awi_nopb and obi_trxid = awi_noorder where obi_tglstruk::date BETWEEN date_trunc('month', current_date)::date AND current_date) as ipp on obi_nopb = nopb group by TIPE_BAYAR
             `;
 
-            // Query 3: Rekap SPI Total (Bulan)
             const qSpiTotalBln = `
                 SELECT MEMBER, JUMLAH_PB, ITEM_MIX, GROSS, NETTO, MARGIN, PRSNT, ONGKIR, MARGIN_AFS, PRSNT_MRGNT
                 FROM (
@@ -787,7 +703,6 @@ _Data diambil real-time dari server._
                     from ( SELECT distinct dtl_outlet, dtl_suboutlet, dtl_cusno, dtl_namamember, dtl_struk_PB, obi_nopb, dtl_tanggal, dtl_struk, dtl_prdcd_ctn, dtl_qty_pcs, dtl_gross, dtl_netto, dtl_margin, ekspedisi FROM ( SELECT distinct * FROM ( select distinct * from ( select distinct * from ( select distinct dtl_rtype, dtl_tanggal, dtl_jam, dtl_struk, dtl_stat, dtl_kasir, dtl_no_struk, dtl_seqno, dtl_prdcd_ctn, dtl_prdcd, dtl_nama_barang, dtl_unit, dtl_frac, dtl_tag, dtl_bkp, dtl_qty_pcs, dtl_qty, dtl_harga_jual, dtl_diskon, case when dtl_rtype='S' then dtl_gross else dtl_gross * -1 end as dtl_gross, case when dtl_rtype='R' then (dtl_netto * -1) else dtl_netto end as dtl_netto, case when dtl_rtype='R' then (dtl_hpp * -1) else dtl_hpp end as dtl_hpp, case when dtl_rtype='S' then dtl_netto - dtl_hpp else (dtl_netto - dtl_hpp) * -1 end as dtl_margin, dtl_k_div, dtl_nama_div, dtl_k_dept, dtl_nama_dept, dtl_k_katb, dtl_nama_katb, dtl_cusno, dtl_namamember, dtl_memberkhusus, dtl_outlet, dtl_suboutlet, dtl_kategori, dtl_sub_kategori, dtl_tipemember, dtl_group_member, hgb_kodesupplier as dtl_kodesupplier, sup_namasupplier as dtl_namasupplier from ( select distinct date_trunc('day', trjd_transactiondate) as dtl_tanggal, to_char(trjd_transactiondate, 'hh24:mi:ss') as dtl_jam, to_char(trjd_transactiondate, 'yyyymmdd') ||trjd_cashierstation|| trjd_create_by || trjd_transactionno || trjd_transactiontype as dtl_struk, trjd_cashierstation as dtl_stat, trjd_create_by as dtl_kasir, trjd_transactionno as dtl_no_struk, substr(trjd_prdcd, 1, 6) || '0' as dtl_prdcd_ctn, trjd_prdcd as dtl_prdcd, prd_deskripsipanjang as dtl_nama_barang, prd_unit as dtl_unit, prd_frac as dtl_frac, coalesce(prd_kodetag, ' ') as dtl_tag, trjd_flagtax1 as dtl_bkp, trjd_transactiontype as dtl_rtype, trim(trjd_divisioncode) as dtl_k_div, div_namadivisi as dtl_nama_div, substr(trjd_division, 1, 2) as dtl_k_dept, dep_namadepartement as dtl_nama_dept, substr(trjd_division, 3, 2) as dtl_k_katb, kat_namakategori as dtl_nama_katb, trjd_cus_kodemember as dtl_cusno, cus_namamember as dtl_namamember, cus_flagmemberkhusus as dtl_memberkhusus, cus_kodeoutlet as dtl_outlet, upper(cus_kodesuboutlet) as dtl_suboutlet, crm_kategori as dtl_kategori, crm_subkategori as dtl_sub_kategori, trjd_quantity as dtl_qty, trjd_unitprice as dtl_harga_jual, trjd_discount as dtl_diskon, trjd_seqno as dtl_seqno, case when cus_jenismember = 'T' then 'TMI' when cus_flagmemberkhusus = 'Y' then 'KHUSUS' when trjd_create_by in ('IDM', 'ID1', 'ID2') then 'IDM' when trjd_create_by in ('OMI', 'BKL') then 'OMI' else 'REGULER' end as dtl_tipemember, case when cus_flagmemberkhusus = 'Y' then 'GROUP_1_KHUSUS' when trjd_create_by = 'IDM' then 'GROUP_2_IDM' when trjd_create_by in ('OMI', 'BKL') then 'GROUP_3_OMI' when cus_flagmemberkhusus is null and cus_kodeoutlet = '6' then 'GROUP_4_END_USER' else 'GROUP_5_OTHERS' end as dtl_group_member, case when prd_unit = 'KG' and prd_frac = 1000 then trjd_quantity else trjd_quantity * prd_frac end as dtl_qty_pcs, case when trjd_flagtax1 = 'Y' and trjd_create_by in ('IDM', 'OMI', 'BKL') then trjd_nominalamt * 11.1 / 10 else trjd_nominalamt end as dtl_gross, case when trjd_divisioncode = '5' and substr(trjd_division, 1, 2) = '39' then case when 'Y' = 'Y' then trjd_nominalamt end else case when coalesce(tko_kodesbu, 'z') in ('O', 'I') then case when tko_tipeomi in ('HE', 'HG') then trjd_nominalamt - ( case when trjd_flagtax1 = 'Y' and coalesce(trjd_flagtax2, 'z') in ('Y', 'z') and coalesce(prd_kodetag, 'zz') <> 'Q' then (trjd_nominalamt - (trjd_nominalamt / (1 + (coalesce(prd_ppn, 10) / 100)))) else 0 end ) else trjd_nominalamt end else trjd_nominalamt - ( case when substr(trjd_create_by, 1, 2) = 'EX' then 0 else case when trjd_flagtax1 = 'Y' and coalesce(trjd_flagtax2, 'z') in ('Y', 'z') and coalesce(prd_kodetag, 'zz') <> 'Q' then (trjd_nominalamt - (trjd_nominalamt / (1 + (coalesce(prd_ppn, 10) / 100)))) else 0 end end ) end end as dtl_netto, case when trjd_divisioncode = '5' and substr(trjd_division, 1, 2) = '39' then case when 'Y' = 'Y' then trjd_nominalamt - ( case when prd_markupstandard is null then (5 * trjd_nominalamt) / 100 else (prd_markupstandard * trjd_nominalamt) / 100 end ) end else (trjd_quantity / case when prd_unit = 'KG' then 1000 else 1 end) * trjd_baseprice end as dtl_hpp from tbtr_jualdetail left join tbmaster_prodmast on trjd_prdcd = prd_prdcd left join tbmaster_tokoigr on trjd_cus_kodemember = tko_kodecustomer left join tbmaster_customer on trjd_cus_kodemember = cus_kodemember left join tbmaster_customercrm on trjd_cus_kodemember = crm_kodemember left join tbmaster_divisi on trjd_division = div_kodedivisi left join tbmaster_departement on substr(trjd_division, 1, 2) = dep_kodedepartement left join tbmaster_kategori on trjd_division = kat_kodedepartement || kat_kodekategori )sls left join ( select distinct m.hgb_prdcd hgb_prdcd, m.hgb_kodesupplier, s.sup_namasupplier from tbmaster_hargabeli m left join tbmaster_supplier s on m.hgb_kodesupplier = s.sup_kodesupplier where m.hgb_tipe = '2' and m.hgb_recordid is null )gb on dtl_prdcd_ctn=hgb_prdcd ) as detailstruk LEFT JOIN(SELECT distinct NON_PRDCD FROM TBMASTER_PLUNONPROMO) as PLU_NON ON dtl_prdcd_ctn = NON_PRDCD )VSSQ1 LEFT JOIN ( SELECT distinct jh_cus_kodemember, DATE_TRUNC('day', MIN(jh_transactiondate)) AS dtl_belanja_pertama, DATE_TRUNC('day', MAX(jh_transactiondate)) AS dtl_belanja_terakhir FROM tbtr_jualheader GROUP BY jh_cus_kodemember ) AS akt ON dtl_cusno = akt.jh_cus_kodemember ) as sq1 LEFT JOIN ( SELECT distinct DTL_STRUK_PB, OBI_NOPB, Ekspedisi, TIPE_BAYAR FROM ( SELECT distinct To_char(obi_tglstruk, 'yyyymmdd') obi_tglstruk, obi_nostruk, obi_kdstation, CASE WHEN obi_tipebayar ='COD' THEN 'COD' ELSE 'TUNAI' END TIPE_BAYAR, CASE WHEN obi_kdekspedisi ='Ambil di Stock Point Indogrosir' then 'AT' Else 'Kirim' end Ekspedisi, obi_nopb, OBI_EKSPEDISI FROM TBTR_OBI_H ) AS OBIH LEFT JOIN ( SELECT distinct To_char(trjd_transactiondate, 'yyyymmdd') || trjd_cashierstation ||trjd_create_by ||trjd_transactionno ||trjd_transactiontype AS dtl_struk_PB, To_char(trjd_transactiondate, 'yyyymmdd') trjd_transactiondate, trjd_cashierstation, trjd_transactionno FROM TBTR_JUALDETAIL ) JDTL ON OBI_TGLSTRUK = trjd_transactiondate AND OBI_NOSTRUK = trjd_transactionno AND OBI_KDSTATION = trjd_cashierstation ) AS PBH ON dtl_struk = dtl_struk_PB ) as vds WHERE dtl_tanggal::date BETWEEN date_trunc('month', current_date)::date AND current_date ) as vds1 group by obi_nopb,dtl_cusno ) as vds2 left join ( select obi_nopb nopb, obi_trxid trx, round(awi_cost - obi_ekspedisi) ongkir from ( SELECT obi_nopb, obi_tglpb, obi_tglstruk, obi_ekspedisi, obi_trxid FROM TBTR_OBI_H WHERE OBI_RECID='6' AND OBI_KDEKSPEDISI NOT LIKE 'Ambil%' and obi_nostruk is not null and obi_trxid is not null ) as obi_h left join ( select awi_nopb, awi_noorder, awi_tglorder, awi_cost from tbtr_awb_ipp ) as ipp on obi_nopb = awi_nopb and obi_trxid = awi_noorder WHERE obi_tglstruk::date BETWEEN date_trunc('month', current_date)::date AND current_date ) as ipp on obi_nopb = nopb )H1 LEFT JOIN ( SELECT ROUND( (SUM(JML_ITEM)::numeric / NULLIF(COUNT(MEMBER),0)), 1) AS ITEM_MIX FROM ( SELECT TO_CHAR(trjd_transactiondate, 'DD-MM-YY') AS TANGGAL, trjd_cus_kodemember AS MEMBER, COUNT(DISTINCT TRJD_PRDCD) AS JML_ITEM FROM TBTR_JUALDETAIL WHERE DATE(trjd_transactiondate) BETWEEN date_trunc('month', current_date)::date AND current_date GROUP BY TO_CHAR(trjd_transactiondate, 'DD-MM-YY'), trjd_cus_kodemember ) AS sub ) H3 ON 1=1
             `;
 
-            // Eksekusi ketiga query sekaligus
             const [resEksBln, resPayBln, resTotalBln] = await Promise.all([
                 db.query(qEkspedisiBln),
                 db.query(qTipePayBln),
@@ -799,14 +714,12 @@ _Data diambil real-time dari server._
             const currentDay = date.toLocaleDateString('id-ID', {day: 'numeric', month: 'short', year: 'numeric'});
             const periodStr = `${firstDay} - ${currentDay}`;
 
-            // Format Rekap Total
             let totalStr = "Tidak ada data.";
             if (resTotalBln.rows.length > 0) {
                 const rt = resTotalBln.rows[0];
                 totalStr = `*Total Member:* ${formatAngka(rt.member)}\n*Total PB:* ${formatAngka(rt.jumlah_pb)}\n*Item Mix:* ${formatAngka(rt.item_mix)}\n*Gross:* ${formatRupiah(rt.gross)}\n*Netto:* ${formatRupiah(rt.netto)}\n*Margin:* ${formatRupiah(rt.margin)} (${rt.prsnt}%)\n*Ongkir:* ${formatRupiah(rt.ongkir)}\n*Margin in Ongkir:* ${formatRupiah(rt.margin_afs)} (${rt.prsnt_mrgnt}%)`;
             }
 
-            // Format Rekap Tipe Pay
             let payStr = "";
             if (resPayBln.rows.length > 0) {
                 resPayBln.rows.forEach(r => {
@@ -814,7 +727,6 @@ _Data diambil real-time dari server._
                 });
             } else { payStr = "Tidak ada data.\n"; }
 
-            // Format Rekap Ekspedisi
             let eksStr = "";
             if (resEksBln.rows.length > 0) {
                 resEksBln.rows.forEach(r => {
@@ -822,7 +734,6 @@ _Data diambil real-time dari server._
                 });
             } else { eksStr = "Tidak ada data.\n"; }
 
-            // Pesan Balasan
             const replyMsg = `
 📊 *REKAP SALES SPI BULAN BERJALAN*
 📅 ${periodStr}
@@ -842,7 +753,7 @@ ${totalStr}
         }
     }
 
-    // --- 5. FITUR CEK MARGIN MINUS ---
+    // --- 6. FITUR CEK MARGIN MINUS ---
     else if (pesan === '.cekmarmin' || pesan === '.marmin') {
         console.log(`User ${msg.from} meminta laporan Margin Minus.`);
         msg.reply('⏳ Sedang mengecek data margin minus. Mohon tunggu...');
@@ -888,7 +799,7 @@ ${totalStr}
                           THEN (((PRMD_HRGJUAL/1.11)-(ST_AVGCOST*PRD_FRAC))/(PRMD_HRGJUAL/1.11)*100)
                           ELSE (((PRMD_HRGJUAL-(ST_AVGCOST*PRD_FRAC))/PRMD_HRGJUAL)*100)
                         END AS MARGIN_A_MD,
-                   
+                    
                         CASE
                           WHEN PRD_UNIT='KG'
                           THEN (((PRMD_HRGJUAL-(ST_LASTCOST*PRD_FRAC/1000))/PRMD_HRGJUAL)*100)
@@ -919,7 +830,7 @@ ${totalStr}
                     THEN ((ST_AVGCOST*PRD_FRAC)/1000)*1.11
                     ELSE (ST_AVGCOST *PRD_FRAC)*1.11
                   END AS ACOST_INCLUDE,
-                   
+                    
                         CASE
                           WHEN PRD_UNIT='KG'
                           THEN (((PRD_HRGJUAL-(ST_AVGCOST*PRD_FRAC/1000))/PRD_HRGJUAL)*100)
@@ -971,7 +882,6 @@ ${totalStr}
             const data = res.rows;
 
             if (data.length > 0) {
-                // Batasi jumlah yang ditampilkan agar pesan WA tidak terlalu panjang
                 const limit = 10;
                 const totalMinus = data.length;
                 
@@ -979,7 +889,6 @@ ${totalStr}
                 listMsg += `_Menampilkan max ${limit} produk:_\n\n`;
 
                 data.slice(0, limit).forEach((row, i) => {
-                    // Cek mana yang minus, Harga Normal atau MD
                     let minusInfo = '';
                     if (row.margin < 0 && row.margin_a_md < 0) {
                         minusInfo = `*Normal:* ${row.margin}% | *MD:* ${row.margin_a_md}%`;
@@ -1001,7 +910,6 @@ ${totalStr}
                 }
 
                 msg.reply(listMsg.trim());
-
             } else {
                 msg.reply("✅ *Aman!* Tidak ditemukan produk dengan margin minus (Harga Normal & Promo MD) saat ini.");
             }
@@ -1012,7 +920,7 @@ ${totalStr}
         }
     }
 
-    // --- FITUR CEK PB ONGKIR MANUAL ---
+    // --- 7. FITUR CEK PB ONGKIR MANUAL (Khusus hari ini, Semua Status) ---
     else if (pesan === '.cekpbongkir' || pesan === '.pbongkir') {
         console.log(`User ${msg.from} meminta laporan PB Ongkir hari ini.`);
         msg.reply('⏳ Sedang mengecek PB dengan ongkir untuk hari ini...');
@@ -1069,260 +977,90 @@ ${totalStr}
             msg.reply('❌ Gagal mengambil data PB Ongkir.');
         }
     }
-    // --- FITUR CEK KASIR MANUAL ---
+
+    // --- 8. FITUR CEK KASIR MANUAL ---
     else if (pesan === '.cekkasir' || pesan === '.kasir') {
         console.log(`User ${msg.from} meminta status kasir.`);
         msg.reply('⏳ Sedang mengecek status Open/Closing seluruh kasir...');
         
         try {
-            // Gunakan query yang sama persis seperti di checkKasirClosing()
-            // (Copy queryCekKasir dari fungsi di atas dan paste di sini saat implementasi)
-            const queryCekKasir = `SELECT SLS.STAT AS STATION,
-            SLS.KASIR AS KASIR,
-            USR.USERNAME AS NAMA,
-            SLS.CUSTOMER AS CUSTOMER,
-            SLS.STRUK AS STRUK,
-            SLS.PRODUK AS PRODUK,
-            SLS.GROSS AS GROSS,
-            SLS.NETTO AS NETTO,
-            SLS.HPP AS HPP,
-            SLS.MARGIN AS MARGIN,
-            CASE
-                WHEN SLS.STAT || '.' || SLS.KASIR IN (
-                    SELECT JS_CASHIERSTATION || '.' || JS_CASHIERID
-                    FROM (
-                        SELECT JS_KODEIGR,
-                                JS_RECORDID,
-                                JS_CASHIERID,
-                                JS_CASHIERSTATION,
-                                JS_TRANSACTIONDATE,
-                                JS_CASHSTARTAMT,
-                                JS_TOTSALESAMT,
-                                JS_TOTCASHSALESAMT,
-                                JS_TOTCREDITSALESAMT,
-                                JS_TOTCC1AMT,
-                                JS_TOTCC2AMT,
-                                JS_TOTDEBITAMT,
-                                JS_TOTKMMAMT,
-                                JS_TOTVOUCHERQTY,
-                                JS_TOTVOUCHERAMT,
-                                JS_TOTREFUNDAMT,
-                                JS_TOTCASHREFUNDAMT,
-                                JS_TOTCREDITREFUNDAMT,
-                                JS_TOTCCREFUNDAMT,
-                                JS_FREQCASHDRAWL,
-                                JS_FREQCANCELTRANSACTION,
-                                JS_CASHDRAWALAMT,
-                                JS_CASHDRAWEROPENCNT,
-                                JS_TOTCASHADVANCEAMT,
-                                JS_TOTCHARGEAMT,
-                                JS_TOTREMAINVOUCHERVALUE,
-                                JS_RESETAMT,
-                                JS_CASHDRAWERSTART,
-                                JS_CASHDRAWEREND,
-                                JS_TOTCCADMFEE1,
-                                JS_TOTCCADMFEE2,
-                                JS_CREATE_BY,
-                                JS_CREATE_DT,
-                                JS_MODIFY_BY,
-                                JS_MODIFY_DT
-                        FROM tbtr_jualsummary
-                        WHERE DATE_TRUNC('day', js_transactiondate) = CURRENT_DATE 
-                        AND js_cashdrawerend IS NULL
-                    ) AS subquery
-                ) AND SLS.KASIR NOT IN ('IDM', 'OMI', 'BKL', 'ONL', 'ARE','SOS' )
-                THEN 'OPEN'
-                ELSE 'CLOSING'
-            END AS STATUS
-        FROM (
-        SELECT DTL_STAT AS STAT,
-                DTL_KASIR AS KASIR,
-                COUNT(DISTINCT DTL_CUSNO) AS CUSTOMER,
-                COUNT(DISTINCT DTL_STRUK) AS STRUK,
-                COUNT(DISTINCT DTL_PRDCD_CTN) AS PRODUK,
-                TRUNC(SUM(DTL_GROSS)) AS GROSS,
-                TRUNC(SUM(DTL_NETTO)) AS NETTO,
-                TRUNC(SUM(DTL_HPP)) AS HPP,
-                TRUNC(SUM(DTL_MARGIN)) AS MARGIN
-        FROM (
-            SELECT dtl_rtype,
-                    dtl_tanggal,
-                    dtl_struk,
-                    dtl_stat,
-                    dtl_kasir,
-                    dtl_no_struk,
-                    dtl_seqno,
-                    dtl_prdcd_ctn,
-                    dtl_prdcd,
-                    dtl_nama_barang,
-                    dtl_unit,
-                    dtl_frac,
-                    dtl_tag,
-                    dtl_bkp,
-                    CASE
-                        WHEN dtl_rtype = 'S' THEN dtl_qty_pcs
-                        ELSE dtl_qty_pcs * -1
-                    END AS dtl_qty_pcs,
-                    CASE
-                        WHEN dtl_rtype = 'S' THEN dtl_qty
-                        ELSE dtl_qty * -1
-                    END AS dtl_qty,
-                    dtl_harga_jual,
-                    dtl_diskon,
-                    CASE
-                        WHEN dtl_rtype = 'S' THEN dtl_gross
-                        ELSE dtl_gross * -1
-                    END AS dtl_gross,
-                    CASE
-                        WHEN dtl_rtype = 'S' THEN dtl_netto
-                        ELSE dtl_netto * -1
-                    END AS dtl_netto,
-                    CASE
-                        WHEN dtl_rtype = 'S' THEN dtl_hpp
-                        ELSE dtl_hpp * -1
-                    END AS dtl_hpp,
-                    CASE
-                        WHEN dtl_rtype = 'S' THEN dtl_netto - dtl_hpp
-                        ELSE (dtl_netto - dtl_hpp) * -1
-                    END AS dtl_margin,
-                    dtl_k_div,
-                    dtl_k_dept,
-                    dtl_k_katb,
-                    dtl_cusno,
-                    dtl_namamember,
-                    dtl_memberkhusus,
-                    dtl_outlet,
-                    dtl_suboutlet,
+            const queryCekKasir = `
+                SELECT SLS.STAT AS STATION,
+                SLS.KASIR AS KASIR,
+                USR.USERNAME AS NAMA,
+                SLS.CUSTOMER AS CUSTOMER,
+                SLS.STRUK AS STRUK,
+                SLS.PRODUK AS PRODUK,
+                SLS.GROSS AS GROSS,
+                SLS.NETTO AS NETTO,
+                SLS.HPP AS HPP,
+                SLS.MARGIN AS MARGIN,
+                CASE
+                    WHEN SLS.STAT || '.' || SLS.KASIR IN (
+                        SELECT JS_CASHIERSTATION || '.' || JS_CASHIERID
+                        FROM (
+                            SELECT JS_KODEIGR, JS_RECORDID, JS_CASHIERID, JS_CASHIERSTATION, JS_TRANSACTIONDATE, JS_CASHSTARTAMT, JS_TOTSALESAMT, JS_TOTCASHSALESAMT, JS_TOTCREDITSALESAMT, JS_TOTCC1AMT, JS_TOTCC2AMT, JS_TOTDEBITAMT, JS_TOTKMMAMT, JS_TOTVOUCHERQTY, JS_TOTVOUCHERAMT, JS_TOTREFUNDAMT, JS_TOTCASHREFUNDAMT, JS_TOTCREDITREFUNDAMT, JS_TOTCCREFUNDAMT, JS_FREQCASHDRAWL, JS_FREQCANCELTRANSACTION, JS_CASHDRAWALAMT, JS_CASHDRAWEROPENCNT, JS_TOTCASHADVANCEAMT, JS_TOTCHARGEAMT, JS_TOTREMAINVOUCHERVALUE, JS_RESETAMT, JS_CASHDRAWERSTART, JS_CASHDRAWEREND, JS_TOTCCADMFEE1, JS_TOTCCADMFEE2, JS_CREATE_BY, JS_CREATE_DT, JS_MODIFY_BY, JS_MODIFY_DT
+                            FROM tbtr_jualsummary
+                            WHERE DATE_TRUNC('day', js_transactiondate) = CURRENT_DATE 
+                            AND js_cashdrawerend IS NULL
+                        ) AS subquery
+                    ) AND SLS.KASIR NOT IN ('IDM', 'OMI', 'BKL', 'ONL', 'ARE','SOS' )
+                    THEN 'OPEN'
+                    ELSE 'CLOSING'
+                END AS STATUS
+            FROM (
+            SELECT DTL_STAT AS STAT,
+                    DTL_KASIR AS KASIR,
+                    COUNT(DISTINCT DTL_CUSNO) AS CUSTOMER,
+                    COUNT(DISTINCT DTL_STRUK) AS STRUK,
+                    COUNT(DISTINCT DTL_PRDCD_CTN) AS PRODUK,
+                    TRUNC(SUM(DTL_GROSS)) AS GROSS,
+                    TRUNC(SUM(DTL_NETTO)) AS NETTO,
+                    TRUNC(SUM(DTL_HPP)) AS HPP,
+                    TRUNC(SUM(DTL_MARGIN)) AS MARGIN
+            FROM (
+                SELECT dtl_rtype, dtl_tanggal, dtl_struk, dtl_stat, dtl_kasir, dtl_no_struk, dtl_seqno, dtl_prdcd_ctn, dtl_prdcd, dtl_nama_barang, dtl_unit, dtl_frac, dtl_tag, dtl_bkp,
+                    CASE WHEN dtl_rtype = 'S' THEN dtl_qty_pcs ELSE dtl_qty_pcs * -1 END AS dtl_qty_pcs,
+                    CASE WHEN dtl_rtype = 'S' THEN dtl_qty ELSE dtl_qty * -1 END AS dtl_qty,
+                    dtl_harga_jual, dtl_diskon,
+                    CASE WHEN dtl_rtype = 'S' THEN dtl_gross ELSE dtl_gross * -1 END AS dtl_gross,
+                    CASE WHEN dtl_rtype = 'S' THEN dtl_netto ELSE dtl_netto * -1 END AS dtl_netto,
+                    CASE WHEN dtl_rtype = 'S' THEN dtl_hpp ELSE dtl_hpp * -1 END AS dtl_hpp,
+                    CASE WHEN dtl_rtype = 'S' THEN dtl_netto - dtl_hpp ELSE (dtl_netto - dtl_hpp) * -1 END AS dtl_margin,
+                    dtl_k_div, dtl_k_dept, dtl_k_katb, dtl_cusno, dtl_namamember, dtl_memberkhusus, dtl_outlet, dtl_suboutlet,
                     CASE
                         WHEN dtl_memberkhusus = 'Y' THEN 1
                         WHEN dtl_memberkhusus IS NULL AND dtl_kasir <> 'IDM' AND dtl_kasir <> 'OMI' AND dtl_kasir <> 'BKL' THEN 2
                         ELSE 3
                     END AS dtl_tipemember
-            FROM (
-                SELECT sls.trjd_transactiontype AS dtl_rtype,
-                        DATE_TRUNC('day', sls.trjd_transactiondate) AS dtl_tanggal,
-                        TO_CHAR(sls.trjd_transactiondate, 'YYYYMMDD') || 
-                        sls.trjd_cashierstation || 
-                        sls.trjd_create_by || 
-                        sls.trjd_transactionno || 
-                        sls.trjd_transactiontype AS dtl_struk,
-                        sls.trjd_cashierstation AS dtl_stat,
-                        sls.trjd_create_by AS dtl_kasir,
-                        sls.trjd_transactionno AS dtl_no_struk,
-                        sls.trjd_seqno AS dtl_seqno,
-                        SUBSTR(sls.trjd_prdcd, 1, 6) || '0' AS dtl_prdcd_ctn,
-                        sls.trjd_prdcd AS dtl_prdcd,
-                        prd.prd_deskripsipanjang AS dtl_nama_barang,
-                        prd.prd_unit AS dtl_unit,
-                        prd.prd_frac AS dtl_frac,
-                        prd.prd_kodetag AS dtl_tag,
-                        sls.trjd_flagtax1 AS dtl_bkp,
-                        sls.trjd_quantity * prd.prd_frac AS dtl_qty_pcs,
-                        sls.trjd_quantity AS dtl_qty,
-                        sls.trjd_unitprice AS dtl_harga_jual,
-                        sls.trjd_discount AS dtl_diskon,
-                        CASE
-                            WHEN TO_CHAR(sls.trjd_transactiondate, 'YYYYMMDD') > '20230430' AND sls.trjd_flagtax2 = 'Y' AND sls.trjd_create_by IN ('IDM', 'ID1', 'ID2', 'OMI', 'BKL') THEN sls.trjd_nominalamt * 1.11
-                            WHEN TO_CHAR(sls.trjd_transactiondate, 'YYYYMMDD') BETWEEN '20220331' AND '20230430' AND sls.trjd_flagtax1 = 'Y' AND sls.trjd_create_by IN ('IDM', 'ID1', 'ID2', 'OMI', 'BKL') THEN sls.trjd_nominalamt * 1.11
-                            WHEN sls.trjd_flagtax1 = 'Y' AND sls.trjd_create_by IN ('IDM', 'ID1', 'ID2', 'OMI', 'BKL') AND TO_CHAR(sls.trjd_transactiondate, 'YYYYMMDD') <= '20220331' THEN sls.trjd_nominalamt * 11 / 10
-                            ELSE sls.trjd_nominalamt
-                        END AS dtl_gross,
-                        CASE
-                            WHEN sls.trjd_flagtax1 = 'Y' AND sls.trjd_create_by NOT IN ('IDM', 'ID1', 'ID2', 'OMI', 'BKL') AND TO_CHAR(sls.trjd_transactiondate, 'YYYYMMDD') <= '20220331' THEN sls.trjd_nominalamt / 11 * 10
-                            WHEN sls.trjd_flagtax2 = 'Y' AND sls.trjd_create_by NOT IN ('IDM', 'ID1', 'ID2', 'OMI', 'BKL') AND TO_CHAR(sls.trjd_transactiondate, 'YYYYMMDD') > '20230430' THEN sls.trjd_nominalamt / 11.1 * 10
-                            WHEN sls.trjd_flagtax1 = 'Y' AND sls.trjd_create_by NOT IN ('IDM', 'ID1', 'ID2', 'OMI', 'BKL') AND TO_CHAR(sls.trjd_transactiondate, 'YYYYMMDD') BETWEEN '20220331' AND '20230430' THEN sls.trjd_nominalamt / 11.1 * 10
-                            ELSE sls.trjd_nominalamt
-                        END AS dtl_netto,
-                        CASE
-                            WHEN prd.prd_unit = 'KG' THEN sls.trjd_quantity * sls.trjd_baseprice / 1000
-                            ELSE sls.trjd_quantity * sls.trjd_baseprice
-                        END AS dtl_hpp,
-                        sls.trjd_divisioncode AS dtl_k_div,
-                        SUBSTR(sls.trjd_division, 1, 2) AS dtl_k_dept,
-                        SUBSTR(sls.trjd_division, 3, 2) AS dtl_k_katb,
-                        sls.trjd_cus_kodemember AS dtl_cusno,
-                        cus.cus_namamember AS dtl_namamember,
-                        cus.cus_flagmemberkhusus AS dtl_memberkhusus,
-                        cus.cus_kodeoutlet AS dtl_outlet,
-                        cus.cus_kodesuboutlet AS dtl_suboutlet
                 FROM (
-                    SELECT DISTINCT 
-                            trjd_recordid,
-                            trjd_transactiontype,
-                            trjd_transactiondate,
-                            trjd_cashierstation,
-                            trjd_create_by,
-                            trjd_transactionno,
-                            trjd_seqno,
-                            trjd_prdcd,
-                            trjd_flagtax1,
-                            trjd_flagtax2,
-                            trjd_quantity,
-                            trjd_unitprice,
-                            trjd_discount,
-                            trjd_nominalamt,
-                            trjd_baseprice,
-                            trjd_divisioncode,
-                            trjd_division,
-                            trjd_cus_kodemember
+                    SELECT sls.trjd_transactiontype AS dtl_rtype, DATE_TRUNC('day', sls.trjd_transactiondate) AS dtl_tanggal, TO_CHAR(sls.trjd_transactiondate, 'YYYYMMDD') || sls.trjd_cashierstation || sls.trjd_create_by || sls.trjd_transactionno || sls.trjd_transactiontype AS dtl_struk, sls.trjd_cashierstation AS dtl_stat, sls.trjd_create_by AS dtl_kasir, sls.trjd_transactionno AS dtl_no_struk, sls.trjd_seqno AS dtl_seqno, SUBSTR(sls.trjd_prdcd, 1, 6) || '0' AS dtl_prdcd_ctn, sls.trjd_prdcd AS dtl_prdcd, prd.prd_deskripsipanjang AS dtl_nama_barang, prd.prd_unit AS dtl_unit, prd.prd_frac AS dtl_frac, prd.prd_kodetag AS dtl_tag, sls.trjd_flagtax1 AS dtl_bkp, sls.trjd_quantity * prd.prd_frac AS dtl_qty_pcs, sls.trjd_quantity AS dtl_qty, sls.trjd_unitprice AS dtl_harga_jual, sls.trjd_discount AS dtl_diskon,
+                        CASE WHEN TO_CHAR(sls.trjd_transactiondate, 'YYYYMMDD') > '20230430' AND sls.trjd_flagtax2 = 'Y' AND sls.trjd_create_by IN ('IDM', 'ID1', 'ID2', 'OMI', 'BKL') THEN sls.trjd_nominalamt * 1.11 WHEN TO_CHAR(sls.trjd_transactiondate, 'YYYYMMDD') BETWEEN '20220331' AND '20230430' AND sls.trjd_flagtax1 = 'Y' AND sls.trjd_create_by IN ('IDM', 'ID1', 'ID2', 'OMI', 'BKL') THEN sls.trjd_nominalamt * 1.11 WHEN sls.trjd_flagtax1 = 'Y' AND sls.trjd_create_by IN ('IDM', 'ID1', 'ID2', 'OMI', 'BKL') AND TO_CHAR(sls.trjd_transactiondate, 'YYYYMMDD') <= '20220331' THEN sls.trjd_nominalamt * 11 / 10 ELSE sls.trjd_nominalamt END AS dtl_gross,
+                        CASE WHEN sls.trjd_flagtax1 = 'Y' AND sls.trjd_create_by NOT IN ('IDM', 'ID1', 'ID2', 'OMI', 'BKL') AND TO_CHAR(sls.trjd_transactiondate, 'YYYYMMDD') <= '20220331' THEN sls.trjd_nominalamt / 11 * 10 WHEN sls.trjd_flagtax2 = 'Y' AND sls.trjd_create_by NOT IN ('IDM', 'ID1', 'ID2', 'OMI', 'BKL') AND TO_CHAR(sls.trjd_transactiondate, 'YYYYMMDD') > '20230430' THEN sls.trjd_nominalamt / 11.1 * 10 WHEN sls.trjd_flagtax1 = 'Y' AND sls.trjd_create_by NOT IN ('IDM', 'ID1', 'ID2', 'OMI', 'BKL') AND TO_CHAR(sls.trjd_transactiondate, 'YYYYMMDD') BETWEEN '20220331' AND '20230430' THEN sls.trjd_nominalamt / 11.1 * 10 ELSE sls.trjd_nominalamt END AS dtl_netto,
+                        CASE WHEN prd.prd_unit = 'KG' THEN sls.trjd_quantity * sls.trjd_baseprice / 1000 ELSE sls.trjd_quantity * sls.trjd_baseprice END AS dtl_hpp,
+                        sls.trjd_divisioncode AS dtl_k_div, SUBSTR(sls.trjd_division, 1, 2) AS dtl_k_dept, SUBSTR(sls.trjd_division, 3, 2) AS dtl_k_katb, sls.trjd_cus_kodemember AS dtl_cusno, cus.cus_namamember AS dtl_namamember, cus.cus_flagmemberkhusus AS dtl_memberkhusus, cus.cus_kodeoutlet AS dtl_outlet, cus.cus_kodesuboutlet AS dtl_suboutlet
                     FROM (
-                        SELECT trjd_recordid,
-                                trjd_transactiontype,
-                                trjd_transactiondate,
-                                trjd_cashierstation,
-                                trjd_create_by,
-                                trjd_transactionno,
-                                trjd_seqno,
-                                trjd_prdcd,
-                                trjd_flagtax1,
-                                trjd_flagtax2,
-                                trjd_quantity,
-                                trjd_unitprice,
-                                trjd_discount,
-                                trjd_nominalamt,
-                                trjd_baseprice,
-                                trjd_divisioncode,
-                                trjd_division,
-                                trjd_cus_kodemember
-                        FROM tbtr_jualdetail
-                        WHERE DATE_TRUNC('day', trjd_transactiondate) = CURRENT_DATE
-                        AND trjd_recordid IS NULL
-                        UNION ALL
-                        SELECT trjd_recordid,
-                                trjd_transactiontype,
-                                trjd_transactiondate,
-                                trjd_cashierstation,
-                                trjd_create_by,
-                                trjd_transactionno,
-                                trjd_seqno,
-                                trjd_prdcd,
-                                trjd_flagtax1,
-                                trjd_flagtax2,
-                                trjd_quantity,
-                                trjd_unitprice,
-                                trjd_discount,
-                                trjd_nominalamt,
-                                trjd_baseprice,
-                                trjd_divisioncode,
-                                trjd_division,
-                                trjd_cus_kodemember
-                        FROM tbtr_jualdetail_interface
-                        WHERE DATE_TRUNC('day', trjd_transactiondate) = CURRENT_DATE
-                        AND trjd_recordid IS NULL
-                    ) AS livesls
-                ) AS sls
-                LEFT JOIN tbmaster_prodmast prd ON sls.trjd_prdcd = prd.prd_prdcd
-                LEFT JOIN tbmaster_customer cus ON sls.trjd_cus_kodemember = cus.cus_kodemember
-                WHERE sls.trjd_recordid IS NULL
-                AND sls.trjd_quantity <> 0
-            ) AS subquery
-        ) AS subquery2
-        GROUP BY DTL_STAT, DTL_KASIR
-        ORDER BY DTL_STAT DESC, DTL_KASIR ASC
-        ) AS SLS
-        LEFT JOIN TBMASTER_USER USR ON SLS.KASIR = USR.USERID 
-        -- where kasir != 'ONL'
-        ORDER BY STATUS DESC, STAT ASC`;
+                        SELECT DISTINCT trjd_recordid, trjd_transactiontype, trjd_transactiondate, trjd_cashierstation, trjd_create_by, trjd_transactionno, trjd_seqno, trjd_prdcd, trjd_flagtax1, trjd_flagtax2, trjd_quantity, trjd_unitprice, trjd_discount, trjd_nominalamt, trjd_baseprice, trjd_divisioncode, trjd_division, trjd_cus_kodemember
+                        FROM (
+                            SELECT trjd_recordid, trjd_transactiontype, trjd_transactiondate, trjd_cashierstation, trjd_create_by, trjd_transactionno, trjd_seqno, trjd_prdcd, trjd_flagtax1, trjd_flagtax2, trjd_quantity, trjd_unitprice, trjd_discount, trjd_nominalamt, trjd_baseprice, trjd_divisioncode, trjd_division, trjd_cus_kodemember
+                            FROM tbtr_jualdetail WHERE DATE_TRUNC('day', trjd_transactiondate) = CURRENT_DATE AND trjd_recordid IS NULL
+                            UNION ALL
+                            SELECT trjd_recordid, trjd_transactiontype, trjd_transactiondate, trjd_cashierstation, trjd_create_by, trjd_transactionno, trjd_seqno, trjd_prdcd, trjd_flagtax1, trjd_flagtax2, trjd_quantity, trjd_unitprice, trjd_discount, trjd_nominalamt, trjd_baseprice, trjd_divisioncode, trjd_division, trjd_cus_kodemember
+                            FROM tbtr_jualdetail_interface WHERE DATE_TRUNC('day', trjd_transactiondate) = CURRENT_DATE AND trjd_recordid IS NULL
+                        ) AS livesls
+                    ) AS sls
+                    LEFT JOIN tbmaster_prodmast prd ON sls.trjd_prdcd = prd.prd_prdcd
+                    LEFT JOIN tbmaster_customer cus ON sls.trjd_cus_kodemember = cus.cus_kodemember
+                    WHERE sls.trjd_recordid IS NULL AND sls.trjd_quantity <> 0
+                ) AS subquery
+            ) AS subquery2
+            GROUP BY DTL_STAT, DTL_KASIR
+            ORDER BY DTL_STAT DESC, DTL_KASIR ASC
+            ) AS SLS
+            LEFT JOIN TBMASTER_USER USR ON SLS.KASIR = USR.USERID 
+            ORDER BY STATUS DESC, STAT ASC
+            `;
+
             const res = await db.query(queryCekKasir);
 
             if (res.rows.length > 0) {
@@ -1357,89 +1095,7 @@ ${totalStr}
             msg.reply('❌ Gagal menarik data kasir.');
         }
     }
-    // --- KONFIGURASI TAMBAHAN ---
-const INTERVAL_CEK_ONGKIR = 5; // Cek setiap 5 menit
-let notifiedPBWithOngkir = new Set(); // Memori agar tidak kirim PB yang sama berulang kali
-
-// Update pada saat client READY
-client.on('ready', () => {
-    console.log('✅ Bot WhatsApp siap digunakan!');
-    
-    // Interval yang sudah ada
-    setInterval(checkKasirClosing, INTERVAL_CEK_MENIT * 60 * 1000);
-    
-    // TAMBAHKAN INTERVAL BARU INI
-    setInterval(checkPBWithOngkir, INTERVAL_CEK_ONGKIR * 60 * 1000);
-    
-    console.log(`✅ Auto-cek Kasir Closing aktif.`);
-    console.log(`✅ Auto-cek PB Ongkir aktif (Setiap ${INTERVAL_CEK_ONGKIR} menit).`);
 });
 
-        // --- FUNGSI AUTO CEK PB DENGAN ONGKIR ---
-        async function checkPBWithOngkir() {
-            // Reset memori notifikasi setiap ganti hari
-            const todayStr = new Date().toLocaleDateString('id-ID');
-            if (todayStr !== lastCheckDate) {
-                notifiedPBWithOngkir.clear();
-                // lastCheckDate sudah diupdate di fungsi checkKasirClosing, 
-                // tapi kita pastikan di sini juga jika perlu.
-            }
-
-            try {
-                // Query sesuai permintaan: Periode bulan berjalan (tgl 1 s/d hari ini)
-                const queryOngkir = `
-                    SELECT
-                        obi_notrans AS NO_PB,
-                        obi_nopb AS NOPB,
-                        obi_kdmember AS MEMBER,
-                        cus_namamember AS NAMA,
-                        cus_alamatmember8 AS TUJUAN_KIRIM,
-                        obi_tglpb AS TGL_PB,
-                        obi_ekspedisi AS ONGKIR,
-                        obi_ttlorder + obi_ttlppn - obi_ttldiskon AS RP_PESANAN
-                    FROM
-                        tbtr_obi_h
-                    LEFT JOIN
-                        tbmaster_customer ON obi_kdmember = cus_kodemember
-                    WHERE 
-                        obi_tglpb BETWEEN DATE_TRUNC('month', CURRENT_DATE) AND CURRENT_DATE
-                        AND obi_kdekspedisi IN ('Indopaket Mobil (Max 2 Ton)', 'Indopaket Motor (Max 25kg) NEXTDAY')
-                        AND obi_recid IS NULL
-                        AND obi_EKSPEDISI > '1'
-                    ORDER BY
-                        obi_tglpb ASC
-                `;
-
-                const res = await db.query(queryOngkir);
-                let newPBFound = [];
-
-                res.rows.forEach(row => {
-                    if (!notifiedPBWithOngkir.has(row.nopb)) {
-                        newPBFound.push(row);
-                        notifiedPBWithOngkir.add(row.nopb); // Tandai sudah dinotif
-                    }
-                });
-
-                if (newPBFound.length > 0) {
-                    let msgStr = `🚚 *ADA PB BARU DENGAN ONGKIR* 🚚\n`;
-                    msgStr += `Periode: Bulan Berjalan\n\n`;
-
-                    newPBFound.forEach(pb => {
-                        msgStr += `📄 *No PB:* ${pb.nopb}\n`;
-                        msgStr += `👤 *Member:* ${pb.member} - ${pb.nama.trim()}\n`;
-                        msgStr += `📍 *Tujuan:* ${pb.tujuan_kirim || '-'}\n`;
-                        msgStr += `💰 *Ongkir:* ${formatRupiah(pb.ongkir)}\n`;
-                        msgStr += `💵 *Total Pesanan:* ${formatRupiah(pb.rp_pesanan)}\n`;
-                        msgStr += `---------------------------\n`;
-                    });
-
-                    client.sendMessage(TARGET_NUMBER, msgStr.trim());
-                    console.log(`✅ Berhasil mengirim notif ongkir untuk ${newPBFound.length} PB baru.`);
-                }
-            } catch (err) {
-                console.error('❌ Error saat cek PB Ongkir:', err);
-            }
-}
-});
-
+// Start the client
 client.initialize();
