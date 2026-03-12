@@ -202,25 +202,28 @@ client.on('message', async msg => {
 🤖 *MAIN MENU BOT*
 
 1️⃣ *.cekpb / .pb*
-   👉 Laporan PB (Siap Picking/Struk) hari ini.
+    👉 Laporan PB (Siap Picking/Struk) hari ini.
 
 2️⃣ *.sales / .ceksales*
-   👉 Laporan Sales, Margin, & Member Real-time.
+    👉 Laporan Sales, Margin, & Member Real-time.
 
 3️⃣ *.rekapspi / .spi*
-   👉 Laporan Rekap Sales SPI HARI INI (Total, Tipe Pay, Ekspedisi).
+    👉 Laporan Rekap Sales SPI HARI INI (Total, Tipe Pay, Ekspedisi).
 
 4️⃣ *.spibulan / .rekapspibulan*
-   👉 Laporan Rekap Sales SPI BULAN BERJALAN.
+    👉 Laporan Rekap Sales SPI BULAN BERJALAN.
 
 5️⃣ *.cekmarmin / .marmin*
-   👉 Cek Produk dengan Margin Minus (Normal & MD).
+    👉 Cek Produk dengan Margin Minus (Normal & MD).
 
 6️⃣ *.cekkasir / .kasir*
-   👉 Cek Status Open/Closing Kasir Hari Ini.
+    👉 Cek Status Open/Closing Kasir Hari Ini.
 
-7️⃣ *.tanya / .menu*
-   👉 Menampilkan menu ini.
+7️⃣ *.cekpbongkir / .pbongkir*
+    👉 Cek PB yang memiliki Ongkir hari ini.
+
+8️⃣ *.tanya / .menu*
+    👉 Menampilkan menu ini.
 
 _Silakan ketik perintah di atas._
         `.trim();
@@ -1008,6 +1011,64 @@ ${totalStr}
             msg.reply('❌ Terjadi kesalahan saat menarik data Margin Minus.');
         }
     }
+
+    // --- FITUR CEK PB ONGKIR MANUAL ---
+    else if (pesan === '.cekpbongkir' || pesan === '.pbongkir') {
+        console.log(`User ${msg.from} meminta laporan PB Ongkir hari ini.`);
+        msg.reply('⏳ Sedang mengecek PB dengan ongkir untuk hari ini...');
+
+        try {
+            const queryOngkirManual = `
+                SELECT
+                    obi_nopb AS NOPB,
+                    obi_kdmember AS MEMBER,
+                    cus_namamember AS NAMA,
+                    obi_ekspedisi AS ONGKIR,
+                    CASE
+                        WHEN obi_recid = '6' THEN 'SELESAI'
+                        WHEN obi_recid = '1' THEN 'SIAP PICKING'
+                        WHEN obi_recid = '2' THEN 'SIAP PACKING'
+                        WHEN obi_recid = '3' THEN 'SIAP DRAFT STRUK'
+                        WHEN obi_recid = '4' THEN 'KONFIRMASI PEMBAYARAN'
+                        WHEN obi_recid = '5' THEN 'SIAP STRUK'
+                        WHEN obi_recid LIKE 'B%' THEN 'BATAL'
+                        WHEN obi_recid IS NULL THEN 'SIAP SEND HANDHELD'
+                        ELSE obi_recid
+                    END AS STATUS_PB
+                FROM
+                    tbtr_obi_h
+                LEFT JOIN
+                    tbmaster_customer ON obi_kdmember = cus_kodemember
+                WHERE 
+                    obi_tglpb::date = CURRENT_DATE
+                    AND obi_kdekspedisi IN ('Indopaket Mobil (Max 2 Ton)', 'Indopaket Motor (Max 25kg) NEXTDAY')
+                    AND obi_EKSPEDISI > '1'
+                ORDER BY
+                    obi_tglpb ASC
+            `;
+
+            const res = await db.query(queryOngkirManual);
+
+            if (res.rows.length > 0) {
+                let replyMsg = `🚚 *DAFTAR PB ONGKIR HARI INI* 🚚\n`;
+                replyMsg += `📅 ${new Date().toLocaleDateString('id-ID')}\n\n`;
+
+                res.rows.forEach((row, i) => {
+                    replyMsg += `${i + 1}. *${row.nopb}*\n`;
+                    replyMsg += `   👤 ${row.nama.trim()}\n`;
+                    replyMsg += `   💰 Ongkir: ${formatRupiah(row.ongkir)}\n`;
+                    replyMsg += `   📝 Status: _${row.status_pb}_\n\n`;
+                });
+
+                msg.reply(replyMsg.trim());
+            } else {
+                msg.reply("Bersih! Tidak ada PB dengan ongkir untuk hari ini.");
+            }
+        } catch (err) {
+            console.error('Error Query PB Ongkir Manual:', err);
+            msg.reply('❌ Gagal mengambil data PB Ongkir.');
+        }
+    }
     // --- FITUR CEK KASIR MANUAL ---
     else if (pesan === '.cekkasir' || pesan === '.kasir') {
         console.log(`User ${msg.from} meminta status kasir.`);
@@ -1296,6 +1357,89 @@ ${totalStr}
             msg.reply('❌ Gagal menarik data kasir.');
         }
     }
+    // --- KONFIGURASI TAMBAHAN ---
+const INTERVAL_CEK_ONGKIR = 5; // Cek setiap 5 menit
+let notifiedPBWithOngkir = new Set(); // Memori agar tidak kirim PB yang sama berulang kali
+
+// Update pada saat client READY
+client.on('ready', () => {
+    console.log('✅ Bot WhatsApp siap digunakan!');
+    
+    // Interval yang sudah ada
+    setInterval(checkKasirClosing, INTERVAL_CEK_MENIT * 60 * 1000);
+    
+    // TAMBAHKAN INTERVAL BARU INI
+    setInterval(checkPBWithOngkir, INTERVAL_CEK_ONGKIR * 60 * 1000);
+    
+    console.log(`✅ Auto-cek Kasir Closing aktif.`);
+    console.log(`✅ Auto-cek PB Ongkir aktif (Setiap ${INTERVAL_CEK_ONGKIR} menit).`);
+});
+
+        // --- FUNGSI AUTO CEK PB DENGAN ONGKIR ---
+        async function checkPBWithOngkir() {
+            // Reset memori notifikasi setiap ganti hari
+            const todayStr = new Date().toLocaleDateString('id-ID');
+            if (todayStr !== lastCheckDate) {
+                notifiedPBWithOngkir.clear();
+                // lastCheckDate sudah diupdate di fungsi checkKasirClosing, 
+                // tapi kita pastikan di sini juga jika perlu.
+            }
+
+            try {
+                // Query sesuai permintaan: Periode bulan berjalan (tgl 1 s/d hari ini)
+                const queryOngkir = `
+                    SELECT
+                        obi_notrans AS NO_PB,
+                        obi_nopb AS NOPB,
+                        obi_kdmember AS MEMBER,
+                        cus_namamember AS NAMA,
+                        cus_alamatmember8 AS TUJUAN_KIRIM,
+                        obi_tglpb AS TGL_PB,
+                        obi_ekspedisi AS ONGKIR,
+                        obi_ttlorder + obi_ttlppn - obi_ttldiskon AS RP_PESANAN
+                    FROM
+                        tbtr_obi_h
+                    LEFT JOIN
+                        tbmaster_customer ON obi_kdmember = cus_kodemember
+                    WHERE 
+                        obi_tglpb BETWEEN DATE_TRUNC('month', CURRENT_DATE) AND CURRENT_DATE
+                        AND obi_kdekspedisi IN ('Indopaket Mobil (Max 2 Ton)', 'Indopaket Motor (Max 25kg) NEXTDAY')
+                        AND obi_recid IS NULL
+                        AND obi_EKSPEDISI > '1'
+                    ORDER BY
+                        obi_tglpb ASC
+                `;
+
+                const res = await db.query(queryOngkir);
+                let newPBFound = [];
+
+                res.rows.forEach(row => {
+                    if (!notifiedPBWithOngkir.has(row.nopb)) {
+                        newPBFound.push(row);
+                        notifiedPBWithOngkir.add(row.nopb); // Tandai sudah dinotif
+                    }
+                });
+
+                if (newPBFound.length > 0) {
+                    let msgStr = `🚚 *ADA PB BARU DENGAN ONGKIR* 🚚\n`;
+                    msgStr += `Periode: Bulan Berjalan\n\n`;
+
+                    newPBFound.forEach(pb => {
+                        msgStr += `📄 *No PB:* ${pb.nopb}\n`;
+                        msgStr += `👤 *Member:* ${pb.member} - ${pb.nama.trim()}\n`;
+                        msgStr += `📍 *Tujuan:* ${pb.tujuan_kirim || '-'}\n`;
+                        msgStr += `💰 *Ongkir:* ${formatRupiah(pb.ongkir)}\n`;
+                        msgStr += `💵 *Total Pesanan:* ${formatRupiah(pb.rp_pesanan)}\n`;
+                        msgStr += `---------------------------\n`;
+                    });
+
+                    client.sendMessage(TARGET_NUMBER, msgStr.trim());
+                    console.log(`✅ Berhasil mengirim notif ongkir untuk ${newPBFound.length} PB baru.`);
+                }
+            } catch (err) {
+                console.error('❌ Error saat cek PB Ongkir:', err);
+            }
+}
 });
 
 client.initialize();
