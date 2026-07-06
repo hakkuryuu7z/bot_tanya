@@ -288,7 +288,10 @@ client.on('message', async msg => {
 7️⃣ *.cekpbongkir / .pbongkir*
     👉 Cek PB yang memiliki Ongkir hari ini.
 
-8️⃣ *.tanya / .menu*
+8️⃣ *.salesmr / .mr*
+    👉 Laporan Sales per MR hari ini.
+
+9️⃣ *.tanya / .menu*
     👉 Menampilkan menu ini.
 
 _Silakan ketik perintah di atas._
@@ -1093,6 +1096,227 @@ ${totalStr}
         } catch (err) {
             console.error('Error Cek Kasir:', err);
             msg.reply('❌ Gagal menarik data kasir.');
+        }
+    }
+    // --- 9. FITUR LAPORAN SALES PER MR ---
+    else if (pesan === '.salesmr' || pesan === '.mr') {
+        console.log(`User ${msg.from} meminta laporan Sales per MR.`);
+        msg.reply('⏳ Sedang menarik data Sales & Status PB per MR hari ini. Mohon tunggu...');
+
+        try {
+            // Query 1: Data Sales & Margin per MR (Transkasi Selesai / Struk)
+            const querySalesMR = `
+                SELECT
+                    z.dtl_tanggal AS tanggal,
+                    z.cus_nosalesman AS mr,
+                    COUNT(DISTINCT z.dtl_cusno) AS member,
+                    COUNT(DISTINCT z.dtl_struk) AS struk, -- Diganti jadi struk karena ini transaksi riil
+                    SUM(z.dtl_gross) AS gross,
+                    SUM(z.dtl_netto) AS netto,
+                    SUM(z.dtl_margin) AS margin,
+                    ROUND(COALESCE(SUM(z.dtl_margin), 0) / NULLIF(SUM(z.dtl_netto), 0) * 100, 2) AS margin_persen,
+                    SUM(CASE WHEN z.dtl_seqno = 1 THEN z.pot_ongkir ELSE 0 END) AS ongkir,
+                    SUM(z.dtl_margin) - SUM(CASE WHEN z.dtl_seqno = 1 THEN z.pot_ongkir ELSE 0 END) AS margin_in_ongkir,
+                    ROUND(
+                        (SUM(z.dtl_margin) - SUM(CASE WHEN z.dtl_seqno = 1 THEN z.pot_ongkir ELSE 0 END)) 
+                        / NULLIF(SUM(z.dtl_netto), 0) * 100, 2
+                    ) AS persen_margin_in_ongkir
+                FROM
+                    (
+                        SELECT
+                            dtl_rtype, dtl_tanggal, dtl_jam, dtl_struk, dtl_stat, dtl_kasir, dtl_no_struk, dtl_seqno, dtl_prdcd_ctn, dtl_prdcd, dtl_nama_barang, dtl_unit, dtl_frac, dtl_tag, dtl_bkp, dtl_qty_pcs, dtl_qty, dtl_harga_jual, dtl_diskon,
+                            CASE WHEN dtl_rtype = 'S' THEN dtl_gross ELSE dtl_gross * - 1 END AS dtl_gross,
+                            CASE WHEN dtl_rtype = 'R' THEN ( dtl_netto * - 1 ) ELSE dtl_netto END AS dtl_netto,
+                            CASE WHEN dtl_rtype = 'R' THEN ( dtl_hpp * - 1 ) ELSE dtl_hpp END AS dtl_hpp,
+                            CASE WHEN dtl_rtype = 'S' THEN dtl_netto - dtl_hpp ELSE ( dtl_netto - dtl_hpp ) * - 1 END AS dtl_margin,
+                            dtl_k_div, dtl_nama_div, dtl_k_dept, dtl_nama_dept, dtl_k_katb, dtl_nama_katb, dtl_cusno, dtl_namamember, dtl_memberkhusus, dtl_outlet, dtl_suboutlet, dtl_kategori, dtl_subkategori, dtl_tipemember, dtl_group_member,
+                            hgb_kodesupplier AS dtl_kodesupplier, sup_namasupplier AS dtl_namasupplier,
+                            jh_belanja_pertama AS dtl_belanja_pertama, jh_belanja_terakhir AS dtl_belanja_terakhir,
+                            cus_nosalesman, cus_jarak, obi_nopb, obi_recid, obi_kdekspedisi,
+                            COALESCE(klk.pot_ongkir, 0) AS pot_ongkir
+                        FROM
+                            (
+                                SELECT
+                                    date_trunc('day', trjd_transactiondate) AS dtl_tanggal, to_char(trjd_transactiondate, 'hh24:mi:ss') AS dtl_jam,
+                                    to_char(trjd_transactiondate, 'yyyymmdd') || trjd_create_by || trjd_transactionno || trjd_transactiontype AS dtl_struk,
+                                    trjd_cashierstation AS dtl_stat, trjd_create_by AS dtl_kasir, trjd_transactionno AS dtl_no_struk,
+                                    substr(trjd_prdcd, 1, 6) || '0' AS dtl_prdcd_ctn, trjd_prdcd AS dtl_prdcd, prd_deskripsipanjang AS dtl_nama_barang, prd_unit AS dtl_unit, prd_frac AS dtl_frac,
+                                    coalesce(prd_kodetag, ' ') AS dtl_tag, trjd_flagtax1 AS dtl_bkp, trjd_transactiontype AS dtl_rtype, TRIM(trjd_divisioncode) AS dtl_k_div, div_namadivisi AS dtl_nama_div,
+                                    substr(trjd_division, 1, 2) AS dtl_k_dept, dep_namadepartement AS dtl_nama_dept, substr(trjd_division, 3, 2) AS dtl_k_katb, kat_namakategori AS dtl_nama_katb,
+                                    trjd_cus_kodemember AS dtl_cusno, cus_namamember AS dtl_namamember, cus_flagmemberkhusus AS dtl_memberkhusus, cus_kodeoutlet AS dtl_outlet, upper(cus_kodesuboutlet) AS dtl_suboutlet,
+                                    crm_kategori AS dtl_kategori, crm_subkategori AS dtl_subkategori, trjd_quantity AS dtl_qty, trjd_unitprice AS dtl_harga_jual, trjd_discount AS dtl_diskon, trjd_seqno AS dtl_seqno,
+                                    CASE
+                                        WHEN cus_jenismember = 'T' THEN 'TMI' WHEN cus_flagmemberkhusus = 'Y' THEN 'KHUSUS'
+                                        WHEN trjd_create_by IN ( 'IDM', 'ID1', 'ID2' ) THEN 'IDM' WHEN trjd_create_by IN ( 'OMI', 'BKL' ) THEN 'OMI' ELSE 'REGULER'
+                                    END AS dtl_tipemember,
+                                    CASE
+                                        WHEN cus_flagmemberkhusus = 'Y' THEN 'GROUP_1_KHUSUS' WHEN trjd_create_by = 'IDM' THEN 'GROUP_2_IDM'
+                                        WHEN trjd_create_by IN ( 'OMI', 'BKL' ) THEN 'GROUP_3_OMI' WHEN cus_flagmemberkhusus IS NULL AND cus_kodeoutlet = '6' THEN 'GROUP_4_END_USER' ELSE 'GROUP_5_OTHERS'
+                                    END AS dtl_group_member,
+                                    CASE WHEN prd_unit = 'KG' AND prd_frac = 1000 THEN trjd_quantity ELSE trjd_quantity * prd_frac END AS dtl_qty_pcs,
+                                    CASE WHEN trjd_flagtax1 = 'Y' AND trjd_create_by IN ( 'IDM', 'OMI', 'BKL' ) THEN trjd_nominalamt * 11.1 / 10 ELSE trjd_nominalamt END AS dtl_gross,
+                                    CASE
+                                        WHEN trjd_divisioncode = '5' AND substr(trjd_division, 1, 2) = '39' THEN CASE WHEN 'Y' = 'Y' THEN trjd_nominalamt END
+                                        ELSE CASE WHEN coalesce(tko_kodesbu, 'z') IN ( 'O', 'I' ) THEN CASE WHEN tko_tipeomi IN ( 'HE', 'HG' ) THEN trjd_nominalamt - ( CASE WHEN trjd_flagtax1 = 'Y' AND coalesce(trjd_flagtax2, 'z') IN ( 'Y', 'z' ) AND coalesce(prd_kodetag, 'zz') <> 'Q' THEN ( trjd_nominalamt - ( trjd_nominalamt / ( 1 + ( coalesce(prd_ppn, 10) / 100 ) ) ) ) ELSE 0 END ) ELSE trjd_nominalamt END ELSE trjd_nominalamt - ( CASE WHEN substr(trjd_create_by, 1, 2) = 'EX' THEN 0 ELSE CASE WHEN trjd_flagtax1 = 'Y' AND coalesce(trjd_flagtax2, 'z') IN ( 'Y', 'z' ) AND coalesce(prd_kodetag, 'zz') <> 'Q' THEN ( trjd_nominalamt - ( trjd_nominalamt / ( 1 + ( coalesce(prd_ppn, 10) / 100 ) ) ) ) ELSE 0 END END ) END
+                                    END AS dtl_netto,
+                                    CASE
+                                        WHEN trjd_divisioncode = '5' AND substr(trjd_division, 1, 2) = '39' THEN CASE WHEN 'Y' = 'Y' THEN trjd_nominalamt - ( CASE WHEN prd_markupstandard IS NULL THEN ( 5 * trjd_nominalamt ) / 100 ELSE ( prd_markupstandard * trjd_nominalamt ) / 100 END ) END
+                                        ELSE ( trjd_quantity / CASE WHEN prd_unit = 'KG' THEN 1000 ELSE 1 END ) * trjd_baseprice
+                                    END AS dtl_hpp,
+                                    cus_nosalesman, cus_jarak, obi_nopb, obi_recid, obi_kdekspedisi
+                                FROM
+                                    tbtr_jualdetail
+                                    LEFT JOIN tbmaster_prodmast ON trjd_prdcd = prd_prdcd
+                                    LEFT JOIN tbmaster_tokoigr ON trjd_cus_kodemember = tko_kodecustomer
+                                    LEFT JOIN tbmaster_customer ON trjd_cus_kodemember = cus_kodemember
+                                    LEFT JOIN tbmaster_customercrm ON trjd_cus_kodemember = crm_kodemember
+                                    LEFT JOIN tbmaster_divisi ON trjd_division = div_kodedivisi
+                                    LEFT JOIN tbmaster_departement ON substr(trjd_division, 1, 2) = dep_kodedepartement
+                                    LEFT JOIN tbmaster_kategori ON trjd_division = kat_kodedepartement || kat_kodekategori
+                                    LEFT JOIN tbtr_obi_h ON trjd_transactiondate = obi_tglstruk AND trjd_cus_kodemember = obi_kdmember AND trjd_transactionno = obi_nostruk 
+                            ) sls
+                            LEFT JOIN (
+                                SELECT m.hgb_prdcd hgb_prdcd, m.hgb_kodesupplier, s.sup_namasupplier
+                                FROM tbmaster_hargabeli m LEFT JOIN tbmaster_supplier s ON m.hgb_kodesupplier = s.sup_kodesupplier
+                                WHERE m.hgb_tipe = '2' AND m.hgb_recordid IS NULL
+                            ) gb ON dtl_prdcd_ctn = hgb_prdcd
+                            LEFT JOIN (
+                                SELECT jh_cus_kodemember, date_trunc('day', MIN(jh_transactiondate)) AS jh_belanja_pertama, date_trunc('day', MAX(jh_transactiondate)) AS jh_belanja_terakhir
+                                FROM tbtr_jualheader WHERE jh_cus_kodemember IS NOT NULL GROUP BY jh_cus_kodemember
+                            ) blj ON dtl_cusno = jh_cus_kodemember
+                            LEFT JOIN (
+                                SELECT kode_member, no_pb, pot_ongkir FROM payment_klikigr WHERE pot_ongkir <> 0
+                            ) klk ON dtl_cusno = kode_member AND obi_nopb = no_pb
+                    ) z
+                WHERE
+                    z.dtl_tanggal = CURRENT_DATE
+                GROUP BY 
+                    z.dtl_tanggal, z.cus_nosalesman
+                HAVING 
+                    COALESCE(SUM(z.dtl_netto), 0) <> 0;
+            `;
+
+            // Query 2: Status PB Live Hari Ini Per MR
+            const queryStatusPB = `
+                SELECT 
+                    CASE
+                        WHEN obi_recid = '6' THEN 'SELESAI'
+                        WHEN obi_recid = '1' THEN 'SIAP PICKING'
+                        WHEN obi_recid = '2' THEN 'SIAP PACKING'
+                        WHEN obi_recid = '3' THEN 'SIAP DRAFT STRUK'
+                        WHEN obi_recid = '4' THEN 'KONFIRMASI PEMBAYARAN'
+                        WHEN obi_recid = '5' THEN 'SIAP STRUK'
+                        WHEN obi_recid LIKE 'B%' THEN 'BATAL'
+                        WHEN obi_recid IS NULL THEN 'SIAP SEND HANDHELD'
+                        ELSE obi_recid
+                    END AS status,
+                    COUNT(obi_nopb) AS pb,
+                    cus_nosalesman AS mr
+                FROM 
+                    tbtr_obi_h 
+                LEFT JOIN 
+                    tbmaster_customer ON obi_kdmember = cus_kodemember
+                WHERE 
+                    obi_tglpb::date = CURRENT_DATE
+                GROUP BY
+                    obi_recid, cus_nosalesman;
+            `;
+
+            // Jalankan kedua query secara paralel biar cepet
+            const [resSales, resPB] = await Promise.all([
+                db.query(querySalesMR),
+                db.query(queryStatusPB)
+            ]);
+            
+            // Gabungkan Data ke dalam Object (Map) berdasarkan MR
+            let dataMR = {};
+
+            // 1. Masukkan data Sales
+            resSales.rows.forEach(row => {
+                const mrKey = row.mr ? row.mr.trim() : 'TANPA_MR';
+                if (!dataMR[mrKey]) dataMR[mrKey] = { sales: null, pb_list: [], total_pb: 0 };
+                dataMR[mrKey].sales = row;
+            });
+
+            // 2. Masukkan data Status PB
+            resPB.rows.forEach(row => {
+                const mrKey = row.mr ? row.mr.trim() : 'TANPA_MR';
+                if (!dataMR[mrKey]) dataMR[mrKey] = { sales: null, pb_list: [], total_pb: 0 };
+                
+                const jmlPB = parseInt(row.pb) || 0;
+                dataMR[mrKey].pb_list.push({ status: row.status, qty: jmlPB });
+                dataMR[mrKey].total_pb += jmlPB;
+            });
+
+            // Render Output Pesan WhatsApp
+            const keysMR = Object.keys(dataMR).sort(); // Urutkan nama MR sesuai alfabet
+
+            if (keysMR.length > 0) {
+                const today = new Date().toLocaleDateString('id-ID', {
+                    weekday: 'long', year: 'numeric', month: 'long', day: 'numeric'
+                });
+
+                let replyMsg = `📊 *LAPORAN SALES & PB PER MR*\n📅 ${today}\n`;
+                replyMsg += `---------------------------\n`;
+
+                let totalAllSales = 0;
+                let totalAllMargin = 0;
+                let totalSemuaPB = 0;
+
+                keysMR.forEach(mrName => {
+                    const mr = dataMR[mrName];
+                    const namaMRDisplay = (mrName === 'TANPA_MR') ? 'TANPA MR (KOSONG)' : mrName;
+                    
+                    replyMsg += `👤 *MR: ${namaMRDisplay}*\n`;
+                    
+                    // Jika ada data sales-nya hari ini
+                    if (mr.sales) {
+                        const s = mr.sales;
+                        const pMgn = s.margin_persen || 0;
+                        const pMgnOngkir = s.persen_margin_in_ongkir || 0;
+                        
+                        totalAllSales += parseFloat(s.netto) || 0;
+                        totalAllMargin += parseFloat(s.margin) || 0;
+
+                        replyMsg += `*-- [ DATA SALES ] --*\n`;
+                        replyMsg += `├ Cust/Member: ${formatAngka(s.member)} | Struk: ${formatAngka(s.struk)}\n`;
+                        replyMsg += `├ Netto: ${formatRupiah(s.netto)}\n`;
+                        replyMsg += `├ Margin: ${formatRupiah(s.margin)} (${pMgn}%)\n`;
+                        replyMsg += `├ Ongkir: ${formatRupiah(s.ongkir)}\n`;
+                        replyMsg += `└ Mgn In Ongkir: ${formatRupiah(s.margin_in_ongkir)} (${pMgnOngkir}%)\n`;
+                    } else {
+                        replyMsg += `*-- [ DATA SALES ] --*\n`;
+                        replyMsg += `└ _Belum ada transaksi struk/sales._\n`;
+                    }
+
+                    // Jika ada data pergerakan PB-nya hari ini
+                    replyMsg += `*-- [ STATUS PB ] --*\n`;
+                    if (mr.pb_list.length > 0) {
+                        replyMsg += `Total PB Masuk: *${formatAngka(mr.total_pb)}*\n`;
+                        mr.pb_list.forEach(p => {
+                            replyMsg += ` 🔹 ${p.qty} - ${p.status}\n`;
+                        });
+                        totalSemuaPB += mr.total_pb;
+                    } else {
+                        replyMsg += `└ _Tidak ada pergerakan PB._\n`;
+                    }
+                    replyMsg += `\n`; // Spasi antar MR
+                });
+
+                replyMsg += `---------------------------\n`;
+                replyMsg += `📋 *GRAND TOTAL KESELURUHAN*\n`;
+                replyMsg += `Total Seluruh PB Hari Ini: *${formatAngka(totalSemuaPB)} PB*\n`;
+                replyMsg += `Total All Netto: *${formatRupiah(totalAllSales)}*\n`;
+                replyMsg += `Total All Margin: *${formatRupiah(totalAllMargin)}*\n`;
+
+                msg.reply(replyMsg.trim());
+            } else {
+                msg.reply("Belum ada data transaksi Sales maupun PB per MR untuk hari ini.");
+            }
+
+        } catch (err) {
+            console.error('Error Query Sales MR & PB:', err);
+            msg.reply('❌ Terjadi kesalahan saat menarik data. Cek error log di console/PM2.');
         }
     }
 });
