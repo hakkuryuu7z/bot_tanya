@@ -1,6 +1,6 @@
 <div align="center">
   <!-- Replace the src with your actual project Hero Image or SVG -->
-  <img src="https://images.unsplash.com/photo-1551288049-bebda4e38f71?q=80&w=2070&auto=format&fit=crop" width="100%" alt="Bot Tanya Banner" style="border-radius: 12px; margin-bottom: 20px;">
+  <img src="./image.png" width="100%" alt="Bot Tanya Banner" style="border-radius: 12px; margin-bottom: 20px;">
 
   # 🤖 Bot Tanya
 
