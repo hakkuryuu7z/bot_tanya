@@ -1,6 +1,7 @@
 const { Client, LocalAuth } = require('whatsapp-web.js');
 const qrcode = require('qrcode-terminal');
 const { Client: PgClient } = require('pg');
+const cron = require('node-cron');
 
 // --- 1. Konfigurasi Database PostgreSQL ---
 const dbConfig = {
@@ -82,6 +83,20 @@ client.on('ready', () => {
     }, INTERVAL_CEK_MENIT * 60 * 1000);
 
     console.log(`✅ Auto-cek Kasir, PB Ongkir, & Margin Minus diaktifkan (Setiap ${INTERVAL_CEK_MENIT} menit).`);
+
+    cron.schedule('0 8,16 * * *', async () => {
+        console.log('⏰ Menjalankan Cron: Cek Pending PB (Jam 8 Pagi & 4 Sore)');
+        const msgStrAdt = await getPendingPBADTSPIMessage();
+        if (msgStrAdt) {
+            client.sendMessage(TARGET_NUMBER, msgStrAdt.trim());
+        }
+
+        const msgStrKirim = await getPendingKirimMessage();
+        if (msgStrKirim) {
+            client.sendMessage(TARGET_NUMBER, msgStrKirim.trim());
+        }
+    });
+    console.log(`✅ Cron Cek Pending PB ADT & Kirim diaktifkan (Setiap Jam 08:00 dan 16:00).`);
 });
 
 // --- FUNGSI AUTO CEK KASIR CLOSING ---
@@ -422,6 +437,155 @@ async function checkMarginMinusAuto() {
     }
 }
 
+// --- FUNGSI AUTO CEK PENDING PB ADT SPI ---
+async function getPendingPBADTSPIMessage() {
+    try {
+        const query = `
+            SELECT 
+                TO_CHAR(obi_tglpb, 'YYYY-MM-DD') as obi_tglpb_str,
+                CASE 
+                    WHEN obi_recid is null THEN 'siap send hh'
+                    WHEN obi_recid = '1' THEN 'siap picking'
+                    WHEN obi_recid = '2' THEN 'siap packing'
+                    WHEN obi_recid = '3' THEN 'siap draft struk'
+                    WHEN obi_recid = '4' THEN 'konfirmasi pembayaran'
+                    WHEN obi_recid = '5' THEN 'siap struk'
+                    WHEN obi_recid = '6' THEN 'selesai struk'
+                    ELSE 'BATAL'
+                END AS status,
+                obi_nopb,
+                obi_kdmember,
+                obi_kdekspedisi,
+                CASE 
+                    WHEN dsp_totaldsp IS NULL THEN SUM(total)
+                    ELSE dsp_totaldsp
+                END AS totalbayar,
+                CURRENT_DATE - DATE(obi_tglpb) AS lama_hari
+            FROM tbtr_obi_h 
+            LEFT JOIN payment_klikigr AS k ON k.no_pb = obi_nopb
+            LEFT JOIN tbtr_dsp_spi AS spi ON spi.dsp_nopb = obi_nopb
+            WHERE 
+                ((obi_recid != '6' AND obi_recid NOT LIKE 'B%') OR obi_recid IS NULL)
+                AND obi_kdekspedisi = 'Ambil di Stock Point Indogrosir' 
+            GROUP BY 
+                obi_tglpb,
+                obi_recid,
+                obi_nopb,
+                obi_kdmember,
+                obi_kdekspedisi,
+                dsp_totaldsp
+            ORDER BY 
+                obi_tglpb ASC;
+        `;
+        const res = await db.query(query);
+        const data = res.rows;
+
+        if (data.length > 0) {
+            let msgStr = `🚨 *Notifikasi Pending PB Ambil Di Toko (SPI)* 🚨\n\n`;
+            let hasWarning = false;
+            
+            data.forEach((row, index) => {
+                const isWarning = row.lama_hari > 4;
+                if (isWarning) hasWarning = true;
+                
+                const warningIcon = isWarning ? '❗❗' : '🔸';
+                msgStr += `${warningIcon} *${index + 1}. No PB:* ${row.obi_nopb}\n`;
+                msgStr += `├ Tgl: ${row.obi_tglpb_str}\n`;
+                msgStr += `├ Member: ${row.obi_kdmember}\n`;
+                msgStr += `├ Status: ${row.status}\n`;
+                msgStr += `├ Ekspedisi: ${row.obi_kdekspedisi}\n`;
+                msgStr += `├ Total: ${formatRupiah(row.totalbayar)}\n`;
+                msgStr += `└ Lama: *${row.lama_hari} Hari* ${isWarning ? '(WARNING!)' : ''}\n\n`;
+            });
+            
+            if (hasWarning) {
+                msgStr += `⚠️ *PERHATIAN: Ada order yang pending lebih dari 4 hari! Segera follow up!* ⚠️\n`;
+            }
+
+            return msgStr;
+        }
+        return null;
+    } catch (err) {
+        console.error('❌ Error saat cek PB Pending SPI:', err);
+        return null;
+    }
+}
+
+// --- FUNGSI AUTO CEK PENDING KIRIM ---
+async function getPendingKirimMessage() {
+    try {
+        const query = `
+            SELECT 
+                TO_CHAR(obi_tglpb, 'YYYY-MM-DD') as obi_tglpb_str,
+                CASE 
+                    WHEN obi_recid is null THEN 'siap send hh'
+                    WHEN obi_recid = '1' THEN 'siap picking'
+                    WHEN obi_recid = '2' THEN 'siap packing'
+                    WHEN obi_recid = '3' THEN 'siap draft struk'
+                    WHEN obi_recid = '4' THEN 'konfirmasi pembayaran'
+                    WHEN obi_recid = '5' THEN 'siap struk'
+                    WHEN obi_recid = '6' THEN 'selesai struk'
+                    ELSE 'BATAL'
+                END AS status,
+                obi_nopb,
+                obi_kdmember,
+                obi_kdekspedisi,
+                CASE 
+                    WHEN dsp_totaldsp IS NULL THEN SUM(total)
+                    ELSE dsp_totaldsp
+                END AS totalbayar,
+                CURRENT_DATE - DATE(obi_tglpb) AS lama_hari
+            FROM tbtr_obi_h 
+            LEFT JOIN payment_klikigr AS k ON k.no_pb = obi_nopb
+            LEFT JOIN tbtr_dsp_spi AS spi ON spi.dsp_nopb = obi_nopb
+            WHERE 
+                ((obi_recid != '6' AND obi_recid NOT LIKE 'B%') OR obi_recid IS NULL)
+                AND (obi_kdekspedisi != 'Ambil di Stock Point Indogrosir' OR obi_kdekspedisi IS NULL) 
+            GROUP BY 
+                obi_tglpb,
+                obi_recid,
+                obi_nopb,
+                obi_kdmember,
+                obi_kdekspedisi,
+                dsp_totaldsp
+            ORDER BY 
+                obi_tglpb ASC;
+        `;
+        const res = await db.query(query);
+        const data = res.rows;
+
+        if (data.length > 0) {
+            let msgStr = `🚨 *Notifikasi Pending PB Kirim (IPP)* 🚨\n\n`;
+            let hasWarning = false;
+            
+            data.forEach((row, index) => {
+                const isWarning = row.lama_hari > 7;
+                if (isWarning) hasWarning = true;
+                
+                const warningIcon = isWarning ? '❗❗' : '🔸';
+                const ekspedisiText = row.obi_kdekspedisi || '-';
+                msgStr += `${warningIcon} *${index + 1}. No PB:* ${row.obi_nopb}\n`;
+                msgStr += `├ Tgl: ${row.obi_tglpb_str}\n`;
+                msgStr += `├ Member: ${row.obi_kdmember}\n`;
+                msgStr += `├ Status: ${row.status}\n`;
+                msgStr += `├ Ekspedisi: ${ekspedisiText}\n`;
+                msgStr += `├ Total: ${formatRupiah(row.totalbayar)}\n`;
+                msgStr += `└ Lama: *${row.lama_hari} Hari* ${isWarning ? '(WARNING!)' : ''}\n\n`;
+            });
+            
+            if (hasWarning) {
+                msgStr += `⚠️ *PERHATIAN: Ada order yang pending lebih dari 7 hari! Segera follow up!* ⚠️\n`;
+            }
+
+            return msgStr;
+        }
+        return null;
+    } catch (err) {
+        console.error('❌ Error saat cek PB Pending Kirim:', err);
+        return null;
+    }
+}
+
 // --- EVENT LISTENER UNTUK PESAN (COMMAND BOT) ---
 client.on('message', async msg => {
     if (!msg.body) return;
@@ -463,12 +627,40 @@ client.on('message', async msg => {
 8️⃣ *.salesmr / .mr*
     👉 Laporan Sales per MR hari ini.
 
-9️⃣ *.tanya / .menu*
+9️⃣ *.pendingadt*
+    👉 Laporan Pending PB Ambil di Toko (SPI).
+
+🔟 *.pendingkirim*
+    👉 Laporan Pending PB Kirim (IPP).
+
+0️⃣ *.tanya / .menu*
     👉 Menampilkan menu ini.
 
 _Silakan ketik perintah di atas._
         `.trim();
         msg.reply(menuMsg);
+    }
+
+    // --- FITUR LAPORAN PB ADT SPI ---
+    else if (pesan === '.pendingadt') {
+        console.log(`User ${msg.from} meminta laporan PB ADT SPI.`);
+        const msgStr = await getPendingPBADTSPIMessage();
+        if (msgStr) {
+            msg.reply(msgStr.trim());
+        } else {
+            msg.reply('✅ *Informasi:* Tidak ada PB Pending Ambil Di Toko (SPI) saat ini.');
+        }
+    }
+
+    // --- FITUR LAPORAN PB PENDING KIRIM ---
+    else if (pesan === '.pendingkirim') {
+        console.log(`User ${msg.from} meminta laporan PB Pending Kirim.`);
+        const msgStr = await getPendingKirimMessage();
+        if (msgStr) {
+            msg.reply(msgStr.trim());
+        } else {
+            msg.reply('✅ *Informasi:* Tidak ada PB Pending Kirim saat ini.');
+        }
     }
 
     // --- 2. FITUR LAPORAN PB ---
