@@ -4,10 +4,10 @@ const { Client: PgClient } = require('pg');
 
 // --- 1. Konfigurasi Database PostgreSQL ---
 const dbConfig = {
-    user: 'XXX',      // Username database Anda
-    host: '172.XXX.XXX',     // Host database (biasanya localhost)
+    user: 'edp',      // Username database Anda
+    host: '172.31.147.216',     // Host database (biasanya localhost)
     database: 'spibdg2p',   // Nama database Anda
-    password: 'XXXXXXX', // Password database Anda
+    password: '3dp1grVIEW', // Password database Anda
     port: 5432,            // Port default Postgres
 };
 
