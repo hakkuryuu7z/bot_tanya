@@ -33,6 +33,7 @@ const INTERVAL_CEK_MENIT = 5; // Cek Kasir & PB setiap 5 menit
 // Variabel memori agar tidak spam
 let notifiedClosedCashiers = new Set();
 let notifiedPBWithOngkir = new Set();
+let notifiedMarmin = new Set();
 let lastCheckDate = new Date().toISOString().split('T')[0]; // Format: YYYY-MM-DD
 
 // Fungsi Format Rupiah Global
@@ -50,6 +51,7 @@ function handleDailyReset() {
     if (today !== lastCheckDate) {
         console.log(`--- Ganti Hari (${lastCheckDate} -> ${today}): Reset Memori Kasir ---`);
         notifiedClosedCashiers.clear();
+        notifiedMarmin.clear();
         // Catatan: notifiedPBWithOngkir TIDAK di-clear harian agar PB pending bulan ini 
         // tidak dikirim berulang-ulang setiap berganti hari.
         lastCheckDate = today;
@@ -69,15 +71,17 @@ client.on('ready', () => {
     // Jalankan sekali saat baru nyala
     checkKasirClosing();
     checkPBWithOngkir();
+    checkMarginMinusAuto();
 
     // Set interval loop untuk pengecekan background
     setInterval(() => {
         handleDailyReset(); // Cek ganti hari dulu
         checkKasirClosing();
         checkPBWithOngkir();
+        checkMarginMinusAuto();
     }, INTERVAL_CEK_MENIT * 60 * 1000);
 
-    console.log(`✅ Auto-cek Kasir & PB Ongkir diaktifkan (Setiap ${INTERVAL_CEK_MENIT} menit).`);
+    console.log(`✅ Auto-cek Kasir, PB Ongkir, & Margin Minus diaktifkan (Setiap ${INTERVAL_CEK_MENIT} menit).`);
 });
 
 // --- FUNGSI AUTO CEK KASIR CLOSING ---
@@ -247,6 +251,174 @@ async function checkPBWithOngkir() {
         }
     } catch (err) {
         console.error('❌ Error saat cek PB Ongkir:', err);
+    }
+}
+
+// --- FUNGSI AUTO CEK MARGIN MINUS ---
+async function checkMarginMinusAuto() {
+    try {
+        const queryMargin = `
+                SELECT PRD_KODEDIVISI DIV,
+                  PRD_PRDCD PLU,
+                  PRD_DESKRIPSIPANJANG DESKRIPSI,
+                  PRD_FRAC FRAC,
+                  PRD_UNIT UNIT,
+                  PRD_KODETAG TAG,
+                  ST_SALDOAKHIR LPP,
+                  PRD_HRGJUAL HRG,
+                  PRMD_HRGJUAL HRG_P,
+                  LCOST LCOST_PCS,
+                  ACOST ACOST_PCS,
+                  ACOST_INCLUDE A_COST_INC,
+                  ROUND(MARGIN_A::numeric, 2) MARGIN,
+                  ROUND(MARGIN_L::numeric, 2) MARGIN_LCOST,
+                  ROUND(MARGIN_A_MD::numeric, 2) MARGIN_A_MD,
+                  ROUND(MARGIN_L_MD::numeric, 2) MARGIN_L_MD
+                FROM
+                  (SELECT PRD_KODEDIVISI,
+                    PRD_PRDCD,
+                    PRD_DESKRIPSIPANJANG,
+                    PRD_FRAC,
+                    PRD_UNIT,
+                    PRD_KODETAG,
+                    ST_SALDOAKHIR,
+                    PRD_HRGJUAL,
+                    PRMD_HRGJUAL,
+                    LCOST,
+                    ACOST,
+                    ACOST_INCLUDE,
+                    MARGIN_A,
+                    MARGIN_L,
+                    
+                        CASE
+                          WHEN PRD_UNIT='KG'
+                          THEN (((PRMD_HRGJUAL-(ST_AVGCOST*PRD_FRAC/1000))/PRMD_HRGJUAL)*100)
+                          WHEN COALESCE(prd_flagbkp1,'T') ='Y' and COALESCE(prd_flagbkp2,'T') ='Y'
+                          THEN (((PRMD_HRGJUAL/1.11)-(ST_AVGCOST*PRD_FRAC))/(PRMD_HRGJUAL/1.11)*100)
+                          ELSE (((PRMD_HRGJUAL-(ST_AVGCOST*PRD_FRAC))/PRMD_HRGJUAL)*100)
+                        END AS MARGIN_A_MD,
+                    
+                        CASE
+                          WHEN PRD_UNIT='KG'
+                          THEN (((PRMD_HRGJUAL-(ST_LASTCOST*PRD_FRAC/1000))/PRMD_HRGJUAL)*100)
+                          WHEN COALESCE(prd_flagbkp1,'T') ='Y' and COALESCE(prd_flagbkp2,'T') ='Y'
+                          THEN (((PRMD_HRGJUAL/1.11)-(ST_LASTCOST*PRD_FRAC))/(PRMD_HRGJUAL/1.11)*100)
+                          ELSE (((PRMD_HRGJUAL-(ST_LASTCOST*PRD_FRAC))/PRMD_HRGJUAL)*100)
+                        END AS MARGIN_L_MD FROM(SELECT PRD_KODEDIVISI,
+                  PRD_PRDCD,
+                  PRD_DESKRIPSIPANJANG,
+                  PRD_FRAC,
+                  PRD_UNIT,
+                  PRD_KODETAG,
+                  ST_SALDOAKHIR,
+                  PRD_HRGJUAL,
+                  ST_LASTCOST,prd_flagbkp2,prd_flagbkp1,ST_AVGCOST,
+                  CASE
+                    WHEN PRD_UNIT='KG'
+                    THEN (ST_LASTCOST*PRD_FRAC)/1000
+                    ELSE ST_LASTCOST *PRD_FRAC
+                  END AS LCOST,
+                  CASE
+                    WHEN PRD_UNIT='KG'
+                    THEN (ST_AVGCOST*PRD_FRAC)/1000
+                    ELSE ST_AVGCOST *PRD_FRAC
+                  END AS ACOST,
+                  CASE
+                    WHEN PRD_UNIT='KG'
+                    THEN ((ST_AVGCOST*PRD_FRAC)/1000)*1.11
+                    ELSE (ST_AVGCOST *PRD_FRAC)*1.11
+                  END AS ACOST_INCLUDE,
+                    
+                        CASE
+                          WHEN PRD_UNIT='KG'
+                          THEN (((PRD_HRGJUAL-(ST_AVGCOST*PRD_FRAC/1000))/PRD_HRGJUAL)*100)
+                          WHEN COALESCE(prd_flagbkp1,'T') ='Y' and COALESCE(prd_flagbkp2,'T') ='Y'
+                          THEN (((PRD_HRGJUAL/1.11)-(ST_AVGCOST*PRD_FRAC))/(PRD_HRGJUAL/1.11)*100)
+                          ELSE (((PRD_HRGJUAL-(ST_AVGCOST*PRD_FRAC))/PRD_HRGJUAL)*100)
+                        END AS MARGIN_A,
+                  
+                        CASE
+                          WHEN PRD_UNIT='KG'
+                          THEN (((PRD_HRGJUAL-(ST_LASTCOST*PRD_FRAC/1000))/PRD_HRGJUAL)*100)
+                          WHEN COALESCE(prd_flagbkp1,'T') ='Y' and COALESCE(prd_flagbkp2,'T') ='Y'
+                          THEN (((PRD_HRGJUAL/1.11)-(ST_LASTCOST*PRD_FRAC))/(PRD_HRGJUAL/1.11)*100)
+                          ELSE (((PRD_HRGJUAL-(ST_LASTCOST*PRD_FRAC))/PRD_HRGJUAL)*100)
+                        END AS MARGIN_L
+                  
+                FROM
+                (SELECT SUBSTR(PRD_PRDCD,1,6)
+                  ||0 PLU,
+                  PRD_PRDCD,
+                  PRD_KODEDIVISI,
+                  PRD_KODEDEPARTEMENT,
+                  PRD_KODEKATEGORIBARANG,
+                  PRD_KODETAG,
+                  PRD_DESKRIPSIPANJANG,
+                  PRD_UNIT,
+                  PRD_FRAC,
+                  PRD_HRGJUAL,
+                  prd_flagbkp1,
+                  prd_flagbkp2
+                FROM tbmaster_prodmast
+                )prd LEFT JOIN
+                (SELECT ST_PRDCD,
+                  ST_SALDOAKHIR,
+                  ST_LASTCOST,
+                  ST_AVGCOST
+                FROM tbmaster_Stock
+                WHERE st_lokasi='01'
+                )stk ON prd.PLU=stk.st_prdcd 
+                  WHERE COALESCE (PRD_KODETAG,'0') NOT IN ('N','X','Z') AND ST_SALDOAKHIR <>0 ORDER BY PRD_PRDCD ASC)HRG_N LEFT JOIN 
+                 (SELECT PRMD_PRDCD AS PLUMD,
+                  PRMD_HRGJUAL
+                FROM TBTR_PROMOMD
+                WHERE CURRENT_DATE BETWEEN DATE(PRMD_TGLAWAL) AND DATE(PRMD_TGLAKHIR)
+                )PRMD ON HRG_N.PRD_PRDCD=PRMD.PLUMD)MARGINM WHERE (MARGIN_A<0 OR MARGIN_A_MD<0)
+        `;
+
+        const res = await db.query(queryMargin);
+        const data = res.rows;
+        let newMinusFound = [];
+
+        data.forEach(row => {
+            if (!notifiedMarmin.has(row.plu)) {
+                newMinusFound.push(row);
+                notifiedMarmin.add(row.plu);
+            }
+        });
+
+        if (newMinusFound.length > 0) {
+            const limit = 10;
+            const totalMinus = newMinusFound.length;
+            
+            let msgStr = `🚨 *Peringatan: ${totalMinus} Produk Margin Minus Baru Terdeteksi* 🚨\n`;
+            msgStr += `_Menampilkan max ${limit} produk:_\n\n`;
+
+            newMinusFound.slice(0, limit).forEach((row, i) => {
+                let minusInfo = '';
+                if (row.margin < 0 && row.margin_a_md < 0) {
+                    minusInfo = `*Normal:* ${row.margin}% | *MD:* ${row.margin_a_md}%`;
+                } else if (row.margin < 0) {
+                    minusInfo = `*Normal:* ${row.margin}%`;
+                } else if (row.margin_a_md < 0) {
+                    minusInfo = `*MD:* ${row.margin_a_md}%`;
+                }
+
+                msgStr += `*${i + 1}. [${row.div}] ${row.deskripsi.trim()}*\n`;
+                msgStr += `├ PLU: ${row.plu}\n`;
+                msgStr += `├ Stock: ${row.lpp}\n`;
+                msgStr += `└ Mgn: ${minusInfo}\n\n`;
+            });
+
+            if (totalMinus > limit) {
+                msgStr += `_...dan ${totalMinus - limit} produk lainnya._\n`;
+            }
+
+            client.sendMessage(TARGET_NUMBER, msgStr.trim());
+            console.log(`✅ Berhasil mengirim notif margin minus untuk ${totalMinus} produk baru.`);
+        }
+    } catch (err) {
+        console.error('❌ Error saat cek Margin Minus Auto:', err);
     }
 }
 
