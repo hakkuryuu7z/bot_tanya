@@ -1,35 +1,50 @@
 const { Client, LocalAuth } = require('whatsapp-web.js');
 const qrcode = require('qrcode-terminal');
-const { Client: PgClient } = require('pg');
+const { Pool } = require('pg');
 const cron = require('node-cron');
+const { stokpoinService, formatPLU, isAdminUser } = require('./stokpoinService');
 
-// --- 1. Konfigurasi Database PostgreSQL ---
-const dbConfig = {
-    user: 'edp',      // Username database Anda
-    host: '172.31.147.216',     // Host database (biasanya localhost)
-    database: 'spibdg2p',   // Nama database Anda
-    password: '3dp1grVIEW', // Password database Anda
-    port: 5432,            // Port default Postgres
-};
+// --- Penanganan Error Global (Mencegah bot crash / loop restart di PM2) ---
+process.on('unhandledRejection', (reason, promise) => {
+    console.error('⚠️ [Unhandled Rejection]:', reason);
+});
 
-const db = new PgClient(dbConfig);
+process.on('uncaughtException', (err) => {
+    console.error('❌ [Uncaught Exception]:', err);
+});
+
+// --- 1. Konfigurasi Database PostgreSQL (Connection Pool) ---
+const { dbConfig, TARGET_NUMBER, INTERVAL_CEK_MENIT } = require('./config');
+
+const db = new Pool(dbConfig);
+
+// Tangani error koneksi idle agar tidak memutus aplikasi
+db.on('error', (err) => {
+    console.error('⚠️ [PostgreSQL Pool Error]:', err.message);
+});
 
 // Koneksi ke Database
-db.connect()
-    .then(() => console.log('✅ Terhubung ke PostgreSQL'))
-    .catch(err => console.error('❌ Gagal konek DB', err.stack));
+db.query('SELECT 1')
+    .then(() => console.log('✅ Terhubung ke PostgreSQL (Connection Pool)'))
+    .catch(err => console.error('❌ Gagal konek DB:', err.stack));
 
 // --- 2. Konfigurasi Bot WhatsApp ---
 const client = new Client({
     authStrategy: new LocalAuth(), // Menyimpan sesi agar tidak perlu scan QR ulang
     puppeteer: {
-        args: ['--no-sandbox'], // Diperlukan jika run di server/VPS tertentu
+        headless: true,
+        args: [
+            '--no-sandbox',
+            '--disable-setuid-sandbox',
+            '--disable-dev-shm-usage',
+            '--disable-accelerated-2d-canvas',
+            '--no-first-run',
+            '--no-zygote',
+            '--disable-gpu',
+        ],
     }
 });
 
-// --- KONFIGURASI NOTIFIKASI OTOMATIS ---
-const TARGET_NUMBER = '6283137952543-1589357426@g.us'; 
-const INTERVAL_CEK_MENIT = 5; // Cek Kasir & PB setiap 5 menit
 
 // Variabel memori agar tidak spam
 let notifiedClosedCashiers = new Set();
@@ -65,6 +80,31 @@ client.on('qr', (qr) => {
     console.log('Silakan scan QR Code di atas dengan WhatsApp Anda.');
 });
 
+// Event saat Sesi Berhasil Diautentikasi
+client.on('authenticated', () => {
+    console.log('✅ Sesi WhatsApp berhasil diautentikasi (Authenticated)!');
+});
+
+// Event saat Autentikasi Gagal
+client.on('auth_failure', (msg) => {
+    console.error('❌ Autentikasi WhatsApp gagal:', msg);
+});
+
+// Event saat WhatsApp Terputus
+client.on('disconnected', (reason) => {
+    console.warn(`⚠️ Sesi WhatsApp terputus (Disconnected). Alasan: ${reason}`);
+});
+
+// Event saat sinkronisasi / loading screen WhatsApp
+client.on('loading_screen', (percent, message) => {
+    console.log(`⏳ Loading screen WhatsApp: ${percent}% - ${message}`);
+});
+
+// Event saat perubahan state
+client.on('change_state', (state) => {
+    console.log(`ℹ️ State WhatsApp: ${state}`);
+});
+
 // Event saat Bot Ready
 client.on('ready', () => {
     console.log('✅ Bot WhatsApp siap digunakan!');
@@ -85,15 +125,19 @@ client.on('ready', () => {
     console.log(`✅ Auto-cek Kasir, PB Ongkir, & Margin Minus diaktifkan (Setiap ${INTERVAL_CEK_MENIT} menit).`);
 
     cron.schedule('0 8,16 * * *', async () => {
-        console.log('⏰ Menjalankan Cron: Cek Pending PB (Jam 8 Pagi & 4 Sore)');
-        const msgStrAdt = await getPendingPBADTSPIMessage();
-        if (msgStrAdt) {
-            client.sendMessage(TARGET_NUMBER, msgStrAdt.trim());
-        }
+        try {
+            console.log('⏰ Menjalankan Cron: Cek Pending PB (Jam 8 Pagi & 4 Sore)');
+            const msgStrAdt = await getPendingPBADTSPIMessage();
+            if (msgStrAdt) {
+                await client.sendMessage(TARGET_NUMBER, msgStrAdt.trim());
+            }
 
-        const msgStrKirim = await getPendingKirimMessage();
-        if (msgStrKirim) {
-            client.sendMessage(TARGET_NUMBER, msgStrKirim.trim());
+            const msgStrKirim = await getPendingKirimMessage();
+            if (msgStrKirim) {
+                await client.sendMessage(TARGET_NUMBER, msgStrKirim.trim());
+            }
+        } catch (cronErr) {
+            console.error('❌ Error saat menjalankan Cron Jam 8/16:', cronErr);
         }
     });
     console.log(`✅ Cron Cek Pending PB ADT & Kirim diaktifkan (Setiap Jam 08:00 dan 16:00).`);
@@ -204,7 +248,7 @@ async function checkKasirClosing() {
                 msgStr += `🧾 Struk: ${formatAngka(c.struk)} | Cust: ${formatAngka(c.customer)}\n\n`;
             });
 
-            client.sendMessage(TARGET_NUMBER, msgStr.trim());
+            await client.sendMessage(TARGET_NUMBER, msgStr.trim());
             console.log(`Berhasil mengirim notif closing otomatis untuk ${newClosed.length} kasir.`);
         }
     } catch (err) {
@@ -261,7 +305,7 @@ async function checkPBWithOngkir() {
                 msgStr += `---------------------------\n`;
             });
 
-            client.sendMessage(TARGET_NUMBER, msgStr.trim());
+            await client.sendMessage(TARGET_NUMBER, msgStr.trim());
             console.log(`✅ Berhasil mengirim notif ongkir untuk ${newPBFound.length} PB baru.`);
         }
     } catch (err) {
@@ -429,8 +473,44 @@ async function checkMarginMinusAuto() {
                 msgStr += `_...dan ${totalMinus - limit} produk lainnya._\n`;
             }
 
-            client.sendMessage(TARGET_NUMBER, msgStr.trim());
+            await client.sendMessage(TARGET_NUMBER, msgStr.trim());
             console.log(`✅ Berhasil mengirim notif margin minus untuk ${totalMinus} produk baru.`);
+
+            // --- OTOMASI AUTO-OFF CMS STOKPOIN ---
+            // Ambil daftar PLU unik (7 digit dengan akhiran 0) untuk dimatikan sekali saja
+            const uniquePluList = [...new Set(
+                newMinusFound.map(r => formatPLU(r.plu)).filter(Boolean)
+            )];
+
+            console.log(`[Auto-Off Marmin] Memproses matikan ${uniquePluList.length} PLU unik di CMS Stokpoin:`, uniquePluList);
+
+            let autoOffSummary = [];
+            for (const targetPlu of uniquePluList) {
+                try {
+                    const toggleRes = await stokpoinService.toggleStatus(targetPlu, 'off');
+                    if (toggleRes.alreadyInState) {
+                        autoOffSummary.push(`• PLU *${targetPlu}*: ℹ️ Sudah Non-Aktif`);
+                    } else if (toggleRes.success) {
+                        autoOffSummary.push(`• PLU *${targetPlu}*: 🔴 Berhasil di-NONAKTIFKAN`);
+                    } else {
+                        autoOffSummary.push(`• PLU *${targetPlu}*: ⚠️ ${toggleRes.message || 'Gagal mengubah status'}`);
+                    }
+                } catch (e) {
+                    console.error(`[Auto-Off Marmin] Gagal mematikan PLU ${targetPlu}:`, e.message);
+                    autoOffSummary.push(`• PLU *${targetPlu}*: ❌ Error (${e.message})`);
+                }
+            }
+
+            if (autoOffSummary.length > 0) {
+                const autoOffMsg =
+                    `⚡ *LAPORAN OTOMASI AUTO-OFF CMS STOKPOIN*\n` +
+                    `Produk margin minus otomatis dimatikan di admin panel:\n\n` +
+                    autoOffSummary.join('\n') + `\n\n` +
+                    `_Waktu Eksekusi: ${new Date().toLocaleTimeString('id-ID')}_`;
+
+                await client.sendMessage(TARGET_NUMBER, autoOffMsg.trim());
+                console.log(`✅ Laporan Auto-OFF berhasil dikirim ke grup/tujuan.`);
+            }
         }
     } catch (err) {
         console.error('❌ Error saat cek Margin Minus Auto:', err);
@@ -587,8 +667,12 @@ async function getPendingKirimMessage() {
 }
 
 // --- EVENT LISTENER UNTUK PESAN (COMMAND BOT) ---
-client.on('message', async msg => {
+// Menggunakan message_create agar bot merespon pesan masuk maupun pesan saat testing dari nomor sendiri
+client.on('message_create', async msg => {
     if (!msg.body) return;
+
+    // Abaikan pesan keluar dari nomor bot sendiri jika BUKAN command (tidak diawali .)
+    if (msg.fromMe && !msg.body.trim().startsWith('.') && !msg.body.trim().startsWith('!')) return;
 
     const pesan = msg.body.toLowerCase();
 
@@ -598,9 +682,8 @@ client.on('message', async msg => {
         msg.reply(`ID untuk chat/grup ini adalah:\n*${msg.from}*`);
     }
 
-    // --- 1. MENU UTAMA (.tanya) ---
     else if (pesan === '.tanya' || pesan === '.menu') {
-        const menuMsg = `
+        let menuMsg = `
 🤖 *MAIN MENU BOT*
 
 1️⃣ *.cekpb / .pb*
@@ -634,11 +717,24 @@ client.on('message', async msg => {
     👉 Laporan Pending PB Kirim (IPP).
 
 0️⃣ *.tanya / .menu*
-    👉 Menampilkan menu ini.
+    👉 Menampilkan menu ini.`;
 
-_Silakan ketik perintah di atas._
-        `.trim();
-        msg.reply(menuMsg);
+        // Tampilkan menu khusus jika user terdaftar di whitelist Admin
+        if (isAdminUser(msg.from, msg.author)) {
+            menuMsg += `
+
+───────────────────────────
+🔐 *MENU KHUSUS ADMIN (CMS STOKPOIN)*
+📦 *.cek <plu>*
+    👉 Cek status produk di admin panel.
+🔴 *.off <plu>*
+    👉 Mematikan (nonaktifkan) produk di admin panel.
+🟢 *.on <plu>*
+    👉 Mengaktifkan kembali produk di admin panel.`;
+        }
+
+        menuMsg += `\n\n_Silakan ketik perintah di atas._`;
+        msg.reply(menuMsg.trim());
     }
 
     // --- FITUR LAPORAN PB ADT SPI ---
@@ -1681,6 +1777,108 @@ ${totalStr}
         } catch (err) {
             console.error('Error Query Sales MR & PB:', err);
             msg.reply('❌ Terjadi kesalahan saat menarik data. Cek error log di console/PM2.');
+        }
+    }
+
+    // ==========================================
+    // --- FITUR ADMIN: KONTROL CMS STOKPOIN ---
+    // ==========================================
+
+    // 1. Cek Status Produk
+    else if (pesan.startsWith('.cek ') || pesan.startsWith('!cek ')) {
+        if (!isAdminUser(msg.from, msg.author)) {
+            msg.reply('⛔ *Akses Ditolak:* Perintah ini khusus untuk Admin.');
+            return;
+        }
+
+        const rawPlu = msg.body.trim().split(/\s+/)[1];
+        if (!rawPlu) {
+            msg.reply('⚠️ *Format Salah!* Masukkan nomor PLU produk.\nContoh: `.cek 60410` atau `.cek 1416940`');
+            return;
+        }
+
+        const formattedPlu = formatPLU(rawPlu);
+        msg.reply(`⏳ Sedang memeriksa PLU *${formattedPlu}* di CMS Stokpoin...`);
+
+        try {
+            const result = await stokpoinService.checkStatus(rawPlu);
+            if (!result.found) {
+                msg.reply(`❌ *PRODUK TIDAK DITEMUKAN*\n\nPLU: *${formattedPlu}*\nKeterangan: ${result.message || 'Tidak ada data di tabel CMS.'}`);
+                return;
+            }
+
+            const isAktif = result.status.toLowerCase().includes('aktif') && !result.status.toLowerCase().includes('non');
+            const statusIcon = isAktif ? '🟢 AKTIF' : '🔴 NON-AKTIF';
+
+            const replyText =
+                `📦 *DETAIL PRODUK CMS STOKPOIN*\n` +
+                `──────────────────────────\n` +
+                `🏢 *Cabang:* ${result.cabIgr}\n` +
+                `🏷️ *PLU:* ${result.plu}\n` +
+                `📝 *Nama:* ${result.deskripsi}\n` +
+                `📊 *QTY Stock:* ${result.qty}\n` +
+                `🛒 *Booking:* ${result.qtyBooking} | *Transit:* ${result.stockInTransit}\n` +
+                `🔘 *Status:* *${statusIcon}*\n` +
+                `──────────────────────────\n` +
+                `💡 *Aksi Cepat:*\n` +
+                (isAktif
+                    ? `Ketik \`.off ${rawPlu}\` untuk mematikan produk ini.`
+                    : `Ketik \`.on ${rawPlu}\` untuk mengaktifkan produk ini.`);
+
+            msg.reply(replyText);
+        } catch (err) {
+            console.error('[Error .cek]', err);
+            msg.reply(`❌ Terjadi kesalahan: ${err.message}`);
+        }
+    }
+
+    // 2. Matikan Produk (OFF)
+    else if (pesan.startsWith('.off ') || pesan.startsWith('!off ') || pesan.startsWith('.mati ') || pesan.startsWith('.nonaktif ')) {
+        if (!isAdminUser(msg.from, msg.author)) {
+            msg.reply('⛔ *Akses Ditolak:* Perintah ini khusus untuk Admin.');
+            return;
+        }
+
+        const rawPlu = msg.body.trim().split(/\s+/)[1];
+        if (!rawPlu) {
+            msg.reply('⚠️ *Format Salah!* Masukkan nomor PLU yang ingin dimatikan.\nContoh: `.off 60410`');
+            return;
+        }
+
+        const formattedPlu = formatPLU(rawPlu);
+        msg.reply(`⏳ Memproses *OFF* untuk PLU *${formattedPlu}* di CMS Stokpoin...`);
+
+        try {
+            const result = await stokpoinService.toggleStatus(rawPlu, 'off');
+            msg.reply(result.message);
+        } catch (err) {
+            console.error('[Error .off]', err);
+            msg.reply(`❌ Gagal mematikan produk: ${err.message}`);
+        }
+    }
+
+    // 3. Aktifkan Produk (ON)
+    else if (pesan.startsWith('.on ') || pesan.startsWith('!on ') || pesan.startsWith('.hidup ') || pesan.startsWith('.aktif ')) {
+        if (!isAdminUser(msg.from, msg.author)) {
+            msg.reply('⛔ *Akses Ditolak:* Perintah ini khusus untuk Admin.');
+            return;
+        }
+
+        const rawPlu = msg.body.trim().split(/\s+/)[1];
+        if (!rawPlu) {
+            msg.reply('⚠️ *Format Salah!* Masukkan nomor PLU yang ingin diaktifkan.\nContoh: `.on 60410`');
+            return;
+        }
+
+        const formattedPlu = formatPLU(rawPlu);
+        msg.reply(`⏳ Memproses *ON* untuk PLU *${formattedPlu}* di CMS Stokpoin...`);
+
+        try {
+            const result = await stokpoinService.toggleStatus(rawPlu, 'on');
+            msg.reply(result.message);
+        } catch (err) {
+            console.error('[Error .on]', err);
+            msg.reply(`❌ Gagal mengaktifkan produk: ${err.message}`);
         }
     }
 });

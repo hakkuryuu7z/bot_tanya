@@ -62,16 +62,31 @@ cd c:\xampp\htdocs\bot_tanya
 npm install
 ```
 
-### 3. Database Configuration
-Edit the `dbConfig` object in `index.js` to match your PostgreSQL server credentials:
-```javascript
-const dbConfig = {
-    user: 'your_username',
-    host: '172.x.x.x',
-    database: 'your_database',
-    password: 'your_password',
-    port: 5432,
-};
+### 3. Environment & Credentials Configuration
+Salin file `.env.example` menjadi `.env`, lalu sesuaikan kredensial database PostgreSQL, akun CMS Stokpoin, nomor WhatsApp admin whitelist, dan nomor tujuan notifikasi:
+```bash
+cp .env.example .env
+```
+
+Contoh konfigurasi di dalam file `.env`:
+```env
+# Database PostgreSQL
+DB_USER=your_db_username
+DB_HOST=127.0.0.1
+DB_NAME=your_db_name
+DB_PASSWORD=your_db_password
+DB_PORT=5432
+
+# Bot & Notifikasi WhatsApp
+TARGET_NUMBER=your_target_group_or_number@g.us
+INTERVAL_CEK_MENIT=5
+
+# CMS Stokpoin & Admin Whitelist
+ADMIN_WHITELIST=6281234567890,6289876543210
+CMS_BASE_URL=https://cms.stokpoin.com
+CMS_EMAIL=your_email@example.com
+CMS_PASSWORD=your_cms_password
+CMS_HEADLESS=true
 ```
 
 ### 4. Running the Bot

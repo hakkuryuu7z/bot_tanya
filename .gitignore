@@ -1,14 +1,22 @@
 # Dependency (Gak usah diupload, berat)
 node_modules/
 
-# Logs
-logs
-*.log
-npm-debug.log*
+# Environment Variables & Kredensial (PENTING: Jangan diupload ke Git)
+.env
+.env.local
+.env.*.local
 
 # Sesi WhatsApp (PENTING: Jangan diupload, ini rahasia login Anda)
 .wwebjs_auth/
 .wwebjs_cache/
+
+# Sesi Browser Puppeteer Stokpoin
+puppeteer_stokpoin_session/
+
+# Logs
+logs
+*.log
+npm-debug.log*
 
 # System Files
 .DS_Store
