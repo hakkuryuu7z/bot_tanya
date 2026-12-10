@@ -29,10 +29,24 @@ const ADMIN_WHITELIST = process.env.ADMIN_WHITELIST
     ? process.env.ADMIN_WHITELIST.split(',').map((num) => num.trim()).filter(Boolean)
     : [];
 
+// --- 5. Konfigurasi AI Assistant (Gemini) & Whitelist AI ---
+const AI_WHITELIST = process.env.AI_WHITELIST
+    ? process.env.AI_WHITELIST.split(',').map((num) => num.trim()).filter(Boolean)
+    : [];
+
+const AI_CONFIG = {
+    enabled: process.env.AI_ENABLED !== 'false',
+    apiKey: process.env.GEMINI_API_KEY || '',
+    model: process.env.AI_MODEL || 'gemini-3.5-flash-lite',
+    cooldownSeconds: parseInt(process.env.AI_COOLDOWN_SECONDS, 10) || 3,
+};
+
 module.exports = {
     dbConfig,
     TARGET_NUMBER,
     INTERVAL_CEK_MENIT,
     CMS_CONFIG,
     ADMIN_WHITELIST,
+    AI_WHITELIST,
+    AI_CONFIG,
 };

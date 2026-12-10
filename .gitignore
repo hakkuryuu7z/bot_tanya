@@ -13,6 +13,9 @@ node_modules/
 # Sesi Browser Puppeteer Stokpoin
 puppeteer_stokpoin_session/
 
+# Konfigurasi dinamis Auto-OFF PLU
+auto_off_plus.json
+
 # Logs
 logs
 *.log

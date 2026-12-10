@@ -2,7 +2,10 @@ const { Client, LocalAuth } = require('whatsapp-web.js');
 const qrcode = require('qrcode-terminal');
 const { Pool } = require('pg');
 const cron = require('node-cron');
+const fs = require('fs');
+const path = require('path');
 const { stokpoinService, formatPLU, isAdminUser } = require('./stokpoinService');
+const { aiService } = require('./aiService');
 
 // --- Penanganan Error Global (Mencegah bot crash / loop restart di PM2) ---
 process.on('unhandledRejection', (reason, promise) => {
@@ -41,6 +44,11 @@ const client = new Client({
             '--no-first-run',
             '--no-zygote',
             '--disable-gpu',
+            '--disable-background-networking',
+            '--disable-extensions',
+            '--mute-audio',
+            '--disk-cache-size=1',
+            '--media-cache-size=1',
         ],
     }
 });
@@ -51,6 +59,96 @@ let notifiedClosedCashiers = new Set();
 let notifiedPBWithOngkir = new Set();
 let notifiedMarmin = new Set();
 let lastCheckDate = new Date().toISOString().split('T')[0]; // Format: YYYY-MM-DD
+
+// --- Penyimpanan & Tracking Job Otomatis ---
+const AUTO_OFF_FILE = path.join(__dirname, 'auto_off_plus.json');
+
+function loadAutoOffPlus() {
+    try {
+        if (fs.existsSync(AUTO_OFF_FILE)) {
+            const parsed = JSON.parse(fs.readFileSync(AUTO_OFF_FILE, 'utf8'));
+            if (Array.isArray(parsed)) {
+                return parsed
+                    .map(item => {
+                        if (typeof item === 'string') {
+                            const plu = formatPLU(item);
+                            return plu ? { plu, deskripsi: '' } : null;
+                        }
+                        if (item && typeof item === 'object') {
+                            const plu = formatPLU(item.plu);
+                            return plu ? { plu, deskripsi: item.deskripsi || '' } : null;
+                        }
+                        return null;
+                    })
+                    .filter(Boolean);
+            }
+        }
+    } catch (err) {
+        console.error('⚠️ Gagal membaca auto_off_plus.json:', err.message);
+    }
+    return [];
+}
+
+function saveAutoOffPlus(list) {
+    try {
+        fs.writeFileSync(AUTO_OFF_FILE, JSON.stringify(list, null, 2), 'utf8');
+    } catch (err) {
+        console.error('⚠️ Gagal menyimpan auto_off_plus.json:', err.message);
+    }
+}
+
+async function getStokpoinInfo(rawPlu) {
+    const plu = formatPLU(rawPlu);
+    if (!plu) return null;
+
+    let deskripsi = '';
+    try {
+        const res = await stokpoinService.checkStatus(plu);
+        if (res && res.found) {
+            const isAktif = res.status.toLowerCase().includes('aktif') && !res.status.toLowerCase().includes('non');
+            return {
+                found: true,
+                plu: res.plu || plu,
+                deskripsi: (res.deskripsi || '-').trim(),
+                qty: res.qty || '0',
+                statusIcon: isAktif ? '🟢 AKTIF' : '🔴 NON-AKTIF',
+            };
+        }
+        return {
+            found: false,
+            plu,
+            deskripsi: '-',
+            qty: '-',
+            statusIcon: '⚠️ Tidak ada di CMS',
+        };
+    } catch (err) {
+        console.warn(`[getStokpoinInfo ${plu}] Fallback DB:`, err.message);
+        try {
+            const dbRes = await db.query(
+                'SELECT prd_deskripsipanjang FROM tbmaster_prodmast WHERE prd_prdcd = $1 LIMIT 1',
+                [plu]
+            );
+            deskripsi = dbRes.rows[0]?.prd_deskripsipanjang?.trim() || '-';
+        } catch {
+            deskripsi = '-';
+        }
+        return {
+            found: false,
+            plu,
+            deskripsi,
+            qty: '-',
+            statusIcon: '⚠️ Gagal cek CMS',
+        };
+    }
+}
+
+let autoOffPlus = loadAutoOffPlus();
+const jobStats = {
+    botStartedAt: null,
+    lastIntervalRun: null,
+    lastCronRun: null,
+    lastAutoOffRun: null,
+};
 
 // Fungsi Format Rupiah Global
 const formatRupiah = (angka) => {
@@ -108,14 +206,17 @@ client.on('change_state', (state) => {
 // Event saat Bot Ready
 client.on('ready', () => {
     console.log('✅ Bot WhatsApp siap digunakan!');
+    jobStats.botStartedAt = new Date();
     
     // Jalankan sekali saat baru nyala
+    jobStats.lastIntervalRun = new Date();
     checkKasirClosing();
     checkPBWithOngkir();
     checkMarginMinusAuto();
 
     // Set interval loop untuk pengecekan background
     setInterval(() => {
+        jobStats.lastIntervalRun = new Date();
         handleDailyReset(); // Cek ganti hari dulu
         checkKasirClosing();
         checkPBWithOngkir();
@@ -126,6 +227,7 @@ client.on('ready', () => {
 
     cron.schedule('0 8,16 * * *', async () => {
         try {
+            jobStats.lastCronRun = new Date();
             console.log('⏰ Menjalankan Cron: Cek Pending PB (Jam 8 Pagi & 4 Sore)');
             const msgStrAdt = await getPendingPBADTSPIMessage();
             if (msgStrAdt) {
@@ -250,6 +352,34 @@ async function checkKasirClosing() {
 
             await client.sendMessage(TARGET_NUMBER, msgStr.trim());
             console.log(`Berhasil mengirim notif closing otomatis untuk ${newClosed.length} kasir.`);
+
+            // --- AUTO-OFF PLU STOKPOIN SAAT KASIR CLOSING (.setoff) ---
+            if (autoOffPlus.length > 0) {
+                const targetPlus = [...autoOffPlus];
+                let autoOffReport = `🤖 *AUTO-OFF PLU (TRIGGER KASIR CLOSING)*\n`;
+                autoOffReport += `⏰ Pukul: ${new Date().toLocaleTimeString('id-ID')}\n\n`;
+
+                for (const item of targetPlus) {
+                    const plu = item.plu;
+                    try {
+                        const toggleRes = await stokpoinService.toggleStatus(plu, 'off');
+                        const namaProduk = toggleRes.product?.deskripsi || item.deskripsi || '-';
+                        if (toggleRes.alreadyInState) {
+                            autoOffReport += `ℹ️ *${plu}* (${namaProduk}) — Sudah non-aktif\n`;
+                        } else if (toggleRes.success) {
+                            autoOffReport += `🔴 *${plu}* (${namaProduk}) — Berhasil di-OFF-kan\n`;
+                        } else {
+                            autoOffReport += `⚠️ *${plu}* (${namaProduk}) — ${toggleRes.message}\n`;
+                        }
+                    } catch (offErr) {
+                        console.error(`[Auto-OFF Closing Error ${plu}]:`, offErr);
+                        autoOffReport += `❌ *${plu}* — Gagal: ${offErr.message}\n`;
+                    }
+                }
+
+                jobStats.lastAutoOffRun = new Date();
+                await client.sendMessage(TARGET_NUMBER, autoOffReport.trim());
+            }
         }
     } catch (err) {
         console.error('Error saat auto-cek Kasir Closing:', err);
@@ -265,14 +395,15 @@ async function checkPBWithOngkir() {
                 obi_nopb AS NOPB,
                 obi_kdmember AS MEMBER,
                 cus_namamember AS NAMA,
+                cus_pic_member AS MR,
                 cus_alamatmember8 AS TUJUAN_KIRIM,
-                obi_tglpb AS TGL_PB,
+                TO_CHAR(obi_tglpb, 'YYYY-MM-DD') AS TGL_PB,
                 obi_ekspedisi AS ONGKIR,
                 obi_ttlorder + obi_ttlppn - obi_ttldiskon AS RP_PESANAN
             FROM
                 tbtr_obi_h
             LEFT JOIN
-                tbmaster_customer ON obi_kdmember = cus_kodemember
+                tbmaster_customer ON obi_kdmember = cus_kodemember AND cus_kodeigr = '2P'
             WHERE 
                 obi_tglpb BETWEEN DATE_TRUNC('month', CURRENT_DATE) AND CURRENT_DATE
                 AND obi_kdekspedisi IN ('Indopaket Mobil (Max 2 Ton)', 'Indopaket Motor (Max 25kg) NEXTDAY')
@@ -297,8 +428,11 @@ async function checkPBWithOngkir() {
             msgStr += `Periode: Bulan Berjalan\n\n`;
 
             newPBFound.forEach(pb => {
+                const picMR = pb.mr && pb.mr.trim() ? pb.mr.trim() : '-';
                 msgStr += `📄 *No PB:* ${pb.nopb}\n`;
-                msgStr += `👤 *Member:* ${pb.member} - ${pb.nama.trim()}\n`;
+                msgStr += `📅 *Tgl PB:* ${pb.tgl_pb}\n`;
+                msgStr += `👤 *Member:* ${pb.member} - ${pb.nama ? pb.nama.trim() : '-'}\n`;
+                msgStr += `👤 *PIC/MR:* ${picMR}\n`;
                 msgStr += `📍 *Tujuan:* ${pb.tujuan_kirim || '-'}\n`;
                 msgStr += `💰 *Ongkir:* ${formatRupiah(pb.ongkir)}\n`;
                 msgStr += `💵 *Total Pesanan:* ${formatRupiah(pb.rp_pesanan)}\n`;
@@ -535,6 +669,8 @@ async function getPendingPBADTSPIMessage() {
                 END AS status,
                 obi_nopb,
                 obi_kdmember,
+                cus.cus_namamember,
+                cus.cus_pic_member,
                 obi_kdekspedisi,
                 CASE 
                     WHEN dsp_totaldsp IS NULL THEN SUM(total)
@@ -544,6 +680,7 @@ async function getPendingPBADTSPIMessage() {
             FROM tbtr_obi_h 
             LEFT JOIN payment_klikigr AS k ON k.no_pb = obi_nopb
             LEFT JOIN tbtr_dsp_spi AS spi ON spi.dsp_nopb = obi_nopb
+            LEFT JOIN tbmaster_customer AS cus ON cus.cus_kodemember = obi_kdmember AND cus.cus_kodeigr = '2P'
             WHERE 
                 ((obi_recid != '6' AND obi_recid NOT LIKE 'B%') OR obi_recid IS NULL)
                 AND obi_kdekspedisi = 'Ambil di Stock Point Indogrosir' 
@@ -552,6 +689,8 @@ async function getPendingPBADTSPIMessage() {
                 obi_recid,
                 obi_nopb,
                 obi_kdmember,
+                cus.cus_namamember,
+                cus.cus_pic_member,
                 obi_kdekspedisi,
                 dsp_totaldsp
             ORDER BY 
@@ -569,9 +708,14 @@ async function getPendingPBADTSPIMessage() {
                 if (isWarning) hasWarning = true;
                 
                 const warningIcon = isWarning ? '❗❗' : '🔸';
+                const namaCus = row.cus_namamember && row.cus_namamember.trim() ? row.cus_namamember.trim() : '';
+                const memberText = namaCus ? `${row.obi_kdmember} - ${namaCus}` : row.obi_kdmember;
+                const picMR = row.cus_pic_member && row.cus_pic_member.trim() ? row.cus_pic_member.trim() : '-';
+
                 msgStr += `${warningIcon} *${index + 1}. No PB:* ${row.obi_nopb}\n`;
                 msgStr += `├ Tgl: ${row.obi_tglpb_str}\n`;
-                msgStr += `├ Member: ${row.obi_kdmember}\n`;
+                msgStr += `├ Member: ${memberText}\n`;
+                msgStr += `├ PIC/MR: ${picMR}\n`;
                 msgStr += `├ Status: ${row.status}\n`;
                 msgStr += `├ Ekspedisi: ${row.obi_kdekspedisi}\n`;
                 msgStr += `├ Total: ${formatRupiah(row.totalbayar)}\n`;
@@ -609,6 +753,8 @@ async function getPendingKirimMessage() {
                 END AS status,
                 obi_nopb,
                 obi_kdmember,
+                cus.cus_namamember,
+                cus.cus_pic_member,
                 obi_kdekspedisi,
                 CASE 
                     WHEN dsp_totaldsp IS NULL THEN SUM(total)
@@ -618,6 +764,7 @@ async function getPendingKirimMessage() {
             FROM tbtr_obi_h 
             LEFT JOIN payment_klikigr AS k ON k.no_pb = obi_nopb
             LEFT JOIN tbtr_dsp_spi AS spi ON spi.dsp_nopb = obi_nopb
+            LEFT JOIN tbmaster_customer AS cus ON cus.cus_kodemember = obi_kdmember AND cus.cus_kodeigr = '2P'
             WHERE 
                 ((obi_recid != '6' AND obi_recid NOT LIKE 'B%') OR obi_recid IS NULL)
                 AND (obi_kdekspedisi != 'Ambil di Stock Point Indogrosir' OR obi_kdekspedisi IS NULL) 
@@ -626,6 +773,8 @@ async function getPendingKirimMessage() {
                 obi_recid,
                 obi_nopb,
                 obi_kdmember,
+                cus.cus_namamember,
+                cus.cus_pic_member,
                 obi_kdekspedisi,
                 dsp_totaldsp
             ORDER BY 
@@ -644,9 +793,14 @@ async function getPendingKirimMessage() {
                 
                 const warningIcon = isWarning ? '❗❗' : '🔸';
                 const ekspedisiText = row.obi_kdekspedisi || '-';
+                const namaCus = row.cus_namamember && row.cus_namamember.trim() ? row.cus_namamember.trim() : '';
+                const memberText = namaCus ? `${row.obi_kdmember} - ${namaCus}` : row.obi_kdmember;
+                const picMR = row.cus_pic_member && row.cus_pic_member.trim() ? row.cus_pic_member.trim() : '-';
+
                 msgStr += `${warningIcon} *${index + 1}. No PB:* ${row.obi_nopb}\n`;
                 msgStr += `├ Tgl: ${row.obi_tglpb_str}\n`;
-                msgStr += `├ Member: ${row.obi_kdmember}\n`;
+                msgStr += `├ Member: ${memberText}\n`;
+                msgStr += `├ PIC/MR: ${picMR}\n`;
                 msgStr += `├ Status: ${row.status}\n`;
                 msgStr += `├ Ekspedisi: ${ekspedisiText}\n`;
                 msgStr += `├ Total: ${formatRupiah(row.totalbayar)}\n`;
@@ -682,6 +836,29 @@ client.on('message_create', async msg => {
         msg.reply(`ID untuk chat/grup ini adalah:\n*${msg.from}*`);
     }
 
+    // --- FITUR CEK ID UNTUK WHITELIST AI/ADMIN ---
+    else if (pesan === '.whitelist' || pesan === '!whitelist') {
+        const senderRaw = msg.author || msg.from;
+        const cleanSender = String(senderRaw).replace(/@.+/, '').replace(/:\d+/, '');
+        const isGroup = msg.from.endsWith('@g.us');
+        const isAllowedAI = aiService.isAIAllowed(msg.from, msg.author);
+        const isAdmin = isAdminUser(msg.from, msg.author);
+
+        let infoMsg = `🪪 *INFO ID WHITELIST*\n\n`;
+        infoMsg += `👤 *ID/Nomor Pengirim:* \`${cleanSender}\`\n`;
+        if (isGroup) {
+            infoMsg += `👥 *ID Grup:* \`${msg.from}\`\n`;
+        }
+        infoMsg += `🤖 *Akses AI:* ${isAllowedAI ? '✅ Sudah Terdaftar' : '❌ Belum Terdaftar'}\n`;
+        infoMsg += `🔐 *Akses Admin:* ${isAdmin ? '✅ Ya' : '❌ Tidak'}\n\n`;
+        infoMsg += `📋 *Tinggal tambahin ke \`.env\` (AI_WHITELIST):*\n`;
+        infoMsg += isGroup
+            ? `• Khusus orang ini aja: \`${cleanSender}\`\n• Semua member grup ini: \`${msg.from}\``
+            : `• Copy ID ini: \`${cleanSender}\``;
+
+        msg.reply(infoMsg.trim());
+    }
+
     else if (pesan === '.tanya' || pesan === '.menu') {
         let menuMsg = `
 🤖 *MAIN MENU BOT*
@@ -704,8 +881,8 @@ client.on('message_create', async msg => {
 6️⃣ *.cekkasir / .kasir*
     👉 Cek Status Open/Closing Kasir Hari Ini.
 
-7️⃣ *.cekpbongkir / .pbongkir*
-    👉 Cek PB yang memiliki Ongkir hari ini.
+7️⃣ *.cekpbongkir / .pbongkir [kemarin/tgl/all]*
+    👉 Cek PB Ongkir Siap Send Handheld (hari ini, kemarin, tgl spesifik, atau bulan ini).
 
 8️⃣ *.salesmr / .mr*
     👉 Laporan Sales per MR hari ini.
@@ -717,7 +894,17 @@ client.on('message_create', async msg => {
     👉 Laporan Pending PB Kirim (IPP).
 
 0️⃣ *.tanya / .menu*
-    👉 Menampilkan menu ini.`;
+    👉 Menampilkan menu ini.
+⚙️ *.job*
+    👉 Cek semua background job, cron, dan daftar auto-OFF aktif.
+
+🤖 *AI ASSISTANT (GEMINI)*
+💬 *Chat Langsung / .ai <pertanyaan>*
+    👉 Ngobrol atau tanya data toko secara natural (khusus whitelist).
+🪪 *.whitelist*
+    👉 Cek nomor/ID kamu atau grup untuk didaftarkan ke whitelist.
+🧹 *.resetai*
+    👉 Reset riwayat obrolan AI di chat ini.`;
 
         // Tampilkan menu khusus jika user terdaftar di whitelist Admin
         if (isAdminUser(msg.from, msg.author)) {
@@ -730,7 +917,11 @@ client.on('message_create', async msg => {
 🔴 *.off <plu>*
     👉 Mematikan (nonaktifkan) produk di admin panel.
 🟢 *.on <plu>*
-    👉 Mengaktifkan kembali produk di admin panel.`;
+    👉 Mengaktifkan kembali produk di admin panel.
+⏰ *.setoff <plu>*
+    👉 Set PLU otomatis OFF tiap notif kasir closing (tanpa argumen: lihat daftar).
+🗑️ *.setclear [plu]*
+    👉 Hapus semua (atau 1) PLU dari jadwal auto-OFF closing.`;
         }
 
         menuMsg += `\n\n_Silakan ketik perintah di atas._`;
@@ -1383,10 +1574,64 @@ ${totalStr}
         }
     }
 
-    // --- 7. FITUR CEK PB ONGKIR MANUAL (Khusus hari ini, Semua Status) ---
-    else if (pesan === '.cekpbongkir' || pesan === '.pbongkir') {
-        console.log(`User ${msg.from} meminta laporan PB Ongkir hari ini.`);
-        msg.reply('⏳ Sedang mengecek PB dengan ongkir untuk hari ini...');
+    // --- 7. FITUR CEK PB ONGKIR MANUAL (Bisa filter Hari Ini, Kemarin, Tanggal Tertentu, atau Bulan Berjalan) ---
+    else if (pesan === '.cekpbongkir' || pesan === '.pbongkir' || pesan.startsWith('.cekpbongkir ') || pesan.startsWith('.pbongkir ')) {
+        const parts = pesan.trim().split(/\s+/);
+        const arg = parts.slice(1).join(' ').trim();
+
+        let whereClause = '';
+        let labelPeriode = '';
+        let queryParams = [];
+
+        if (!arg || arg === 'hari ini' || arg === 'today' || arg === 'skrg') {
+            whereClause = `obi_tglpb::date = CURRENT_DATE`;
+            labelPeriode = `Hari Ini (${new Date().toLocaleDateString('id-ID')})`;
+        } else if (arg === 'kemarin' || arg === 'kmrn' || arg === 'yesterday') {
+            whereClause = `obi_tglpb::date = CURRENT_DATE - INTERVAL '1 day'`;
+            const yest = new Date();
+            yest.setDate(yest.getDate() - 1);
+            labelPeriode = `Kemarin (${yest.toLocaleDateString('id-ID')})`;
+        } else if (arg === 'all' || arg === 'bulan' || arg === 'semua') {
+            whereClause = `obi_tglpb BETWEEN DATE_TRUNC('month', CURRENT_DATE) AND CURRENT_DATE`;
+            labelPeriode = `Bulan Berjalan (${new Date().toLocaleDateString('id-ID', { month: 'long', year: 'numeric' })})`;
+        } else {
+            // Coba parsing tanggal
+            let targetDate = null;
+            if (/^\d{4}-\d{2}-\d{2}$/.test(arg)) {
+                targetDate = arg;
+            } else if (/^\d{8}$/.test(arg)) {
+                targetDate = `${arg.slice(0, 4)}-${arg.slice(4, 6)}-${arg.slice(6, 8)}`;
+            } else {
+                const dmy = arg.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+                if (dmy) {
+                    const d = dmy[1].padStart(2, '0');
+                    const m = dmy[2].padStart(2, '0');
+                    const y = dmy[3];
+                    targetDate = `${y}-${m}-${d}`;
+                } else if (/^\d{1,2}$/.test(arg)) {
+                    const day = parseInt(arg);
+                    if (day >= 1 && day <= 31) {
+                        const now = new Date();
+                        const y = now.getFullYear();
+                        const m = String(now.getMonth() + 1).padStart(2, '0');
+                        const d = String(day).padStart(2, '0');
+                        targetDate = `${y}-${m}-${d}`;
+                    }
+                }
+            }
+
+            if (targetDate) {
+                whereClause = `obi_tglpb::date = $1::date`;
+                queryParams.push(targetDate);
+                labelPeriode = `Tanggal ${targetDate}`;
+            } else {
+                msg.reply(`⚠️ *Format Tanggal Tidak Dikenal:*\nKetik contoh:\n• *.pbongkir* (Hari ini)\n• *.pbongkir kemarin* (Kemarin)\n• *.pbongkir 2026-10-12* atau *.pbongkir 12-10-2026*\n• *.pbongkir all* (Semua bulan ini)`);
+                return;
+            }
+        }
+
+        console.log(`User ${msg.from} meminta laporan PB Ongkir (${labelPeriode}).`);
+        msg.reply(`⏳ Sedang mengecek PB Ongkir untuk *${labelPeriode}*...`);
 
         try {
             const queryOngkirManual = `
@@ -1394,46 +1639,64 @@ ${totalStr}
                     obi_nopb AS NOPB,
                     obi_kdmember AS MEMBER,
                     cus_namamember AS NAMA,
+                    cus_pic_member AS MR,
+                    cus_alamatmember8 AS TUJUAN_KIRIM,
+                    TO_CHAR(obi_tglpb, 'YYYY-MM-DD') AS TGL_PB,
                     obi_ekspedisi AS ONGKIR,
-                    CASE
-                        WHEN obi_recid = '6' THEN 'SELESAI'
-                        WHEN obi_recid = '1' THEN 'SIAP PICKING'
-                        WHEN obi_recid = '2' THEN 'SIAP PACKING'
-                        WHEN obi_recid = '3' THEN 'SIAP DRAFT STRUK'
-                        WHEN obi_recid = '4' THEN 'KONFIRMASI PEMBAYARAN'
-                        WHEN obi_recid = '5' THEN 'SIAP STRUK'
-                        WHEN obi_recid LIKE 'B%' THEN 'BATAL'
-                        WHEN obi_recid IS NULL THEN 'SIAP SEND HANDHELD'
-                        ELSE obi_recid
-                    END AS STATUS_PB
+                    obi_ttlorder + obi_ttlppn - obi_ttldiskon AS RP_PESANAN
                 FROM
                     tbtr_obi_h
                 LEFT JOIN
-                    tbmaster_customer ON obi_kdmember = cus_kodemember
+                    tbmaster_customer ON obi_kdmember = cus_kodemember AND cus_kodeigr = '2P'
                 WHERE 
-                    obi_tglpb::date = CURRENT_DATE
+                    ${whereClause}
                     AND obi_kdekspedisi IN ('Indopaket Mobil (Max 2 Ton)', 'Indopaket Motor (Max 25kg) NEXTDAY')
+                    AND obi_recid IS NULL
                     AND obi_EKSPEDISI > '1'
                 ORDER BY
-                    obi_tglpb ASC
+                    obi_tglpb ASC, obi_nopb ASC
             `;
 
-            const res = await db.query(queryOngkirManual);
+            const res = await db.query(queryOngkirManual, queryParams);
 
             if (res.rows.length > 0) {
-                let replyMsg = `🚚 *DAFTAR PB ONGKIR HARI INI* 🚚\n`;
-                replyMsg += `📅 ${new Date().toLocaleDateString('id-ID')}\n\n`;
+                let totalOngkir = 0;
+                let totalPesanan = 0;
 
-                res.rows.forEach((row, i) => {
-                    replyMsg += `${i + 1}. *${row.nopb}*\n`;
-                    replyMsg += `   👤 ${row.nama.trim()}\n`;
-                    replyMsg += `   💰 Ongkir: ${formatRupiah(row.ongkir)}\n`;
-                    replyMsg += `   📝 Status: _${row.status_pb}_\n\n`;
+                res.rows.forEach(r => {
+                    totalOngkir += parseFloat(r.ongkir || 0);
+                    totalPesanan += parseFloat(r.rp_pesanan || 0);
                 });
+
+                let replyMsg = `🚚 *DAFTAR PB ONGKIR (SIAP SEND HANDHELD)* 🚚\n`;
+                replyMsg += `📅 Periode: *${labelPeriode}*\n`;
+                replyMsg += `📊 Total PB: *${res.rows.length} PB*\n`;
+                replyMsg += `💰 Total Ongkir: *${formatRupiah(totalOngkir)}*\n`;
+                replyMsg += `💵 Total Nilai: *${formatRupiah(totalPesanan)}*\n`;
+                replyMsg += `---------------------------\n\n`;
+
+                const limitDisplay = 30;
+                const rowsToDisplay = res.rows.slice(0, limitDisplay);
+
+                rowsToDisplay.forEach((row, i) => {
+                    const picMR = row.mr && row.mr.trim() ? row.mr.trim() : '-';
+                    replyMsg += `${i + 1}. *${row.nopb}*\n`;
+                    replyMsg += `   📅 Tgl PB: ${row.tgl_pb}\n`;
+                    replyMsg += `   👤 Member: ${row.member} - ${row.nama ? row.nama.trim() : '-'}\n`;
+                    replyMsg += `   👤 PIC/MR: ${picMR}\n`;
+                    replyMsg += `   📍 Tujuan: ${row.tujuan_kirim || '-'}\n`;
+                    replyMsg += `   💰 Ongkir: ${formatRupiah(row.ongkir)}\n`;
+                    replyMsg += `   💵 Pesanan: ${formatRupiah(row.rp_pesanan)}\n`;
+                    replyMsg += `   📝 Status: _SIAP SEND HANDHELD_\n\n`;
+                });
+
+                if (res.rows.length > limitDisplay) {
+                    replyMsg += `_...dan ${res.rows.length - limitDisplay} PB lainnya (Menampilkan 30 dari ${res.rows.length} PB). Gunakan .pbongkir <tanggal> untuk melihat detail per tanggal._\n`;
+                }
 
                 msg.reply(replyMsg.trim());
             } else {
-                msg.reply("Bersih! Tidak ada PB dengan ongkir untuk hari ini.");
+                msg.reply(`Bersih! Tidak ada PB Ongkir (Siap Send Handheld) untuk ${labelPeriode}.`);
             }
         } catch (err) {
             console.error('Error Query PB Ongkir Manual:', err);
@@ -1568,7 +1831,7 @@ ${totalStr}
             const querySalesMR = `
                 SELECT
                     z.dtl_tanggal AS tanggal,
-                    z.cus_nosalesman AS mr,
+                    z.cus_pic_member AS mr,
                     COUNT(DISTINCT z.dtl_cusno) AS member,
                     COUNT(DISTINCT z.dtl_struk) AS struk, -- Diganti jadi struk karena ini transaksi riil
                     SUM(z.dtl_gross) AS gross,
@@ -1592,7 +1855,7 @@ ${totalStr}
                             dtl_k_div, dtl_nama_div, dtl_k_dept, dtl_nama_dept, dtl_k_katb, dtl_nama_katb, dtl_cusno, dtl_namamember, dtl_memberkhusus, dtl_outlet, dtl_suboutlet, dtl_kategori, dtl_subkategori, dtl_tipemember, dtl_group_member,
                             hgb_kodesupplier AS dtl_kodesupplier, sup_namasupplier AS dtl_namasupplier,
                             jh_belanja_pertama AS dtl_belanja_pertama, jh_belanja_terakhir AS dtl_belanja_terakhir,
-                            cus_nosalesman, cus_jarak, obi_nopb, obi_recid, obi_kdekspedisi,
+                            cus_pic_member, cus_jarak, obi_nopb, obi_recid, obi_kdekspedisi,
                             COALESCE(klk.pot_ongkir, 0) AS pot_ongkir
                         FROM
                             (
@@ -1623,7 +1886,7 @@ ${totalStr}
                                         WHEN trjd_divisioncode = '5' AND substr(trjd_division, 1, 2) = '39' THEN CASE WHEN 'Y' = 'Y' THEN trjd_nominalamt - ( CASE WHEN prd_markupstandard IS NULL THEN ( 5 * trjd_nominalamt ) / 100 ELSE ( prd_markupstandard * trjd_nominalamt ) / 100 END ) END
                                         ELSE ( trjd_quantity / CASE WHEN prd_unit = 'KG' THEN 1000 ELSE 1 END ) * trjd_baseprice
                                     END AS dtl_hpp,
-                                    cus_nosalesman, cus_jarak, obi_nopb, obi_recid, obi_kdekspedisi
+                                    cus_pic_member, cus_jarak, obi_nopb, obi_recid, obi_kdekspedisi
                                 FROM
                                     tbtr_jualdetail
                                     LEFT JOIN tbmaster_prodmast ON trjd_prdcd = prd_prdcd
@@ -1651,7 +1914,7 @@ ${totalStr}
                 WHERE
                     z.dtl_tanggal = CURRENT_DATE
                 GROUP BY 
-                    z.dtl_tanggal, z.cus_nosalesman
+                    z.dtl_tanggal, z.cus_pic_member
                 HAVING 
                     COALESCE(SUM(z.dtl_netto), 0) <> 0;
             `;
@@ -1671,7 +1934,7 @@ ${totalStr}
                         ELSE obi_recid
                     END AS status,
                     COUNT(obi_nopb) AS pb,
-                    cus_nosalesman AS mr
+                    cus_pic_member AS mr
                 FROM 
                     tbtr_obi_h 
                 LEFT JOIN 
@@ -1679,7 +1942,7 @@ ${totalStr}
                 WHERE 
                     obi_tglpb::date = CURRENT_DATE
                 GROUP BY
-                    obi_recid, cus_nosalesman;
+                    obi_recid, cus_pic_member;
             `;
 
             // Jalankan kedua query secara paralel biar cepet
@@ -1879,6 +2142,271 @@ ${totalStr}
         } catch (err) {
             console.error('[Error .on]', err);
             msg.reply(`❌ Gagal mengaktifkan produk: ${err.message}`);
+        }
+    }
+
+    // 4. Set Auto-OFF PLU saat Kasir Closing (.setoff)
+    else if (pesan === '.setoff' || pesan === '!setoff' || pesan.startsWith('.setoff ') || pesan.startsWith('!setoff ')) {
+        if (!isAdminUser(msg.from, msg.author)) {
+            msg.reply('⛔ *Akses Ditolak:* Perintah ini khusus untuk Admin.');
+            return;
+        }
+
+        const rawArgs = msg.body.trim().replace(/^[.!][sS][eE][tT][oO][fF][fF]\s*/, '').trim();
+        if (!rawArgs) {
+            if (autoOffPlus.length === 0) {
+                msg.reply('📋 *DAFTAR AUTO-OFF KASIR CLOSING*\n\n_Belum ada PLU yang diset._\nContoh tambah: `.setoff 60410` atau `.setoff 60410 1416940`');
+            } else {
+                msg.reply(`⏳ Mengecek status ${autoOffPlus.length} PLU di CMS Stokpoin...`);
+                const lines = [];
+                let changed = false;
+                for (let i = 0; i < autoOffPlus.length; i++) {
+                    const item = autoOffPlus[i];
+                    const info = await getStokpoinInfo(item.plu);
+                    if (info.deskripsi && info.deskripsi !== '-' && item.deskripsi !== info.deskripsi) {
+                        item.deskripsi = info.deskripsi;
+                        changed = true;
+                    }
+                    lines.push(
+                        `${i + 1}. *${info.plu}* — ${info.deskripsi}\n` +
+                        `   └ Status CMS: *${info.statusIcon}* (Stock: ${info.qty})`
+                    );
+                }
+                if (changed) saveAutoOffPlus(autoOffPlus);
+                msg.reply(`📋 *DAFTAR AUTO-OFF KASIR CLOSING (${autoOffPlus.length} PLU)*\n\n${lines.join('\n')}\n\n_Akan otomatis di-OFF-kan di CMS Stokpoin setiap ada notif kasir closing._\nKetik \`.setclear\` untuk menghapus.`);
+            }
+            return;
+        }
+
+        const tokens = rawArgs.split(/[\s,]+/).filter(Boolean);
+        msg.reply(`⏳ Mengecek detail & status PLU di CMS Stokpoin...`);
+
+        const added = [];
+        const already = [];
+        const invalid = [];
+
+        for (const tok of tokens) {
+            const formatted = formatPLU(tok);
+            if (!formatted) {
+                invalid.push(tok);
+                continue;
+            }
+
+            const info = await getStokpoinInfo(formatted);
+            const existing = autoOffPlus.find(item => item.plu === formatted);
+
+            if (existing) {
+                if (info.deskripsi && info.deskripsi !== '-') {
+                    existing.deskripsi = info.deskripsi;
+                    saveAutoOffPlus(autoOffPlus);
+                }
+                already.push(info);
+            } else {
+                autoOffPlus.push({ plu: formatted, deskripsi: info.deskripsi !== '-' ? info.deskripsi : '' });
+                added.push(info);
+            }
+        }
+
+        if (added.length > 0) {
+            saveAutoOffPlus(autoOffPlus);
+        }
+
+        let replyText = `⏰ *PENGATURAN AUTO-OFF KASIR CLOSING*\n\n`;
+        if (added.length > 0) {
+            replyText += `✅ *Ditambahkan:*\n`;
+            added.forEach(info => {
+                replyText += `• \`${info.plu}\` — *${info.deskripsi}*\n`;
+                replyText += `  └ Status Admin Panel: *${info.statusIcon}* (Stock: ${info.qty})\n`;
+            });
+            replyText += `\n`;
+        }
+        if (already.length > 0) {
+            replyText += `ℹ️ *Sudah ada di daftar:*\n`;
+            already.forEach(info => {
+                replyText += `• \`${info.plu}\` — *${info.deskripsi}*\n`;
+                replyText += `  └ Status Admin Panel: *${info.statusIcon}* (Stock: ${info.qty})\n`;
+            });
+            replyText += `\n`;
+        }
+        if (invalid.length > 0) replyText += `⚠️ *Format salah:* ${invalid.join(', ')}\n\n`;
+        replyText += `📌 *Total aktif saat ini:* ${autoOffPlus.length} PLU\n`;
+        replyText += `_Ketik \`.job\` untuk cek seluruh job aktif atau \`.setclear\` untuk menghapus._`;
+
+        msg.reply(replyText.trim());
+    }
+
+    // 5. Hapus Daftar Auto-OFF PLU (.setclear)
+    else if (pesan === '.setclear' || pesan === '!setclear' || pesan.startsWith('.setclear ') || pesan.startsWith('!setclear ')) {
+        if (!isAdminUser(msg.from, msg.author)) {
+            msg.reply('⛔ *Akses Ditolak:* Perintah ini khusus untuk Admin.');
+            return;
+        }
+
+        const rawArgs = msg.body.trim().replace(/^[.!][sS][eE][tT][cC][lL][eE][aA][rR]\s*/, '').trim();
+        if (!rawArgs) {
+            const prevCount = autoOffPlus.length;
+            autoOffPlus = [];
+            saveAutoOffPlus(autoOffPlus);
+            msg.reply(`🗑️ *AUTO-OFF CLEARED*\n\nBerhasil menghapus *${prevCount} PLU* dari jadwal auto-OFF kasir closing.`);
+            return;
+        }
+
+        const tokens = rawArgs.split(/[\s,]+/).filter(Boolean).map(formatPLU).filter(Boolean);
+        const removed = [];
+        const notFound = [];
+
+        for (const plu of tokens) {
+            const foundItem = autoOffPlus.find(item => item.plu === plu);
+            if (foundItem) {
+                autoOffPlus = autoOffPlus.filter(item => item.plu !== plu);
+                removed.push(foundItem.deskripsi ? `${plu} (${foundItem.deskripsi})` : plu);
+            } else {
+                notFound.push(plu);
+            }
+        }
+
+        if (removed.length > 0) {
+            saveAutoOffPlus(autoOffPlus);
+        }
+
+        let replyText = `🗑️ *HAPUS AUTO-OFF PLU*\n\n`;
+        if (removed.length > 0) replyText += `✅ *Dihapus:* ${removed.join(', ')}\n`;
+        if (notFound.length > 0) replyText += `ℹ️ *Tidak ada di daftar:* ${notFound.map(p => `\`${p}\``).join(', ')}\n`;
+        replyText += `\n📌 *Sisa aktif:* ${autoOffPlus.length} PLU`;
+        msg.reply(replyText.trim());
+    }
+
+    // ==========================================
+    // --- FITUR MONITORING JOB & CRON (.job) ---
+    // ==========================================
+    else if (pesan === '.job' || pesan === '!job') {
+        const fmtTime = (dt) => dt ? dt.toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' }) : '_Belum pernah jalan_';
+
+        let jobMsg = `⚙️ *STATUS JOB & CRON BOT*\n`;
+        jobMsg += `──────────────────────────\n`;
+        jobMsg += `🟢 *Bot Aktif Sejak:* ${fmtTime(jobStats.botStartedAt)}\n`;
+        jobMsg += `🎯 *Target Notif:* \`${TARGET_NUMBER || '-'}\`\n\n`;
+
+        jobMsg += `1️⃣ *INTERVAL AUTO-CEK (Setiap ${INTERVAL_CEK_MENIT} Menit)*\n`;
+        jobMsg += `   • Cek Kasir Closing\n`;
+        jobMsg += `   • Cek PB Ongkir Siap Send HH\n`;
+        jobMsg += `   • Cek Margin Minus & Auto-OFF Marmin\n`;
+        jobMsg += `   • Terakhir jalan: ${fmtTime(jobStats.lastIntervalRun)}\n\n`;
+
+        jobMsg += `2️⃣ *CRON HARIAN (0 8,16 * * * — 08:00 & 16:00)*\n`;
+        jobMsg += `   • Cek Pending PB ADT (SPI)\n`;
+        jobMsg += `   • Cek Pending PB Kirim (IPP)\n`;
+        jobMsg += `   • Terakhir jalan: ${fmtTime(jobStats.lastCronRun)}\n\n`;
+
+        jobMsg += `3️⃣ *AUTO-OFF PLU SAAT KASIR CLOSING (.setoff)*\n`;
+        if (autoOffPlus.length === 0) {
+            jobMsg += `   • Status: _Kosong (belum ada PLU diset)_\n`;
+        } else {
+            jobMsg += `   • Status: 🔴 *AKTIF (${autoOffPlus.length} PLU)*\n`;
+            for (const item of autoOffPlus) {
+                const info = await getStokpoinInfo(item.plu);
+                if (info.deskripsi && info.deskripsi !== '-' && !item.deskripsi) {
+                    item.deskripsi = info.deskripsi;
+                    saveAutoOffPlus(autoOffPlus);
+                }
+                jobMsg += `   • \`${info.plu}\` — *${info.deskripsi}*\n`;
+                jobMsg += `     └ Admin Panel: *${info.statusIcon}* (Stock: ${info.qty})\n`;
+            }
+        }
+        jobMsg += `   • Terakhir eksekusi: ${fmtTime(jobStats.lastAutoOffRun)}\n`;
+        jobMsg += `──────────────────────────\n`;
+        jobMsg += `_Admin: \`.setoff <plu>\` untuk tambah, \`.setclear\` untuk hapus._`;
+
+        msg.reply(jobMsg.trim());
+    }
+
+    // ==========================================
+    // --- FITUR AI ASSISTANT (GEMINI) ---
+    // ==========================================
+    else if (pesan === '.resetai' || pesan === '!resetai') {
+        if (!aiService.isAIAllowed(msg.from, msg.author)) return;
+        aiService.clearHistory(msg.from);
+        msg.reply('🧹 Riwayat obrolan AI untuk chat ini sudah direset.');
+    }
+
+    else {
+        if (msg.from === 'status@broadcast') return;
+
+        const trimmedBody = msg.body.trim();
+        const isExplicitAI = pesan === '.ai' || pesan === '!ai' || pesan.startsWith('.ai ') || pesan.startsWith('!ai ');
+
+        // Abaikan command berawalan . atau ! yang tidak dikenal (selain .ai / !ai)
+        if (!isExplicitAI && (trimmedBody.startsWith('.') || trimmedBody.startsWith('!'))) {
+            return;
+        }
+
+        const isGroup = msg.from.endsWith('@g.us');
+        let shouldTriggerAI = isExplicitAI;
+
+        if (!shouldTriggerAI && !msg.fromMe) {
+            if (!isGroup) {
+                // Di DM / Private Chat: langsung respon tanpa perlu .ai
+                shouldTriggerAI = true;
+            } else {
+                // Di Grup: respon jika mention bot atau reply pesan bot
+                const botWid = client.info?.wid?._serialized;
+                const isMentioned = botWid && Array.isArray(msg.mentionedIds) && msg.mentionedIds.includes(botWid);
+                let isReplyingBot = false;
+                if (!isMentioned && msg.hasQuotedMsg) {
+                    const quotedMsg = await msg.getQuotedMessage().catch(() => null);
+                    isReplyingBot = Boolean(quotedMsg?.fromMe);
+                }
+                shouldTriggerAI = isMentioned || isReplyingBot;
+            }
+        }
+
+        if (!shouldTriggerAI) return;
+
+        // Validasi Dual Whitelist (ADMIN_WHITELIST atau AI_WHITELIST)
+        if (!aiService.isAIAllowed(msg.from, msg.author)) {
+            if (isExplicitAI) {
+                msg.reply('⛔ *Akses AI Ditolak:* Nomor/grup ini belum terdaftar di `AI_WHITELIST` atau `ADMIN_WHITELIST`.');
+            }
+            return;
+        }
+
+        const promptText = isExplicitAI
+            ? trimmedBody.replace(/^[.!][aA][iI]\s*/, '').trim()
+            : trimmedBody;
+
+        if (!promptText) {
+            msg.reply('💬 Ketik pertanyaan setelah `.ai`, contoh:\n`.ai sales hari ini berapa?`');
+            return;
+        }
+
+        try {
+            const chat = await msg.getChat().catch(() => null);
+            if (chat) await chat.sendStateTyping().catch(() => {});
+
+            const senderKey = msg.author || msg.from;
+            const isAdmin = isAdminUser(msg.from, msg.author);
+            const aiReply = await aiService.ask({
+                chatId: msg.from,
+                senderKey,
+                prompt: promptText,
+                isAdmin,
+                deps: {
+                    db,
+                    stokpoinService,
+                    getPendingPBADTSPIMessage,
+                    getPendingKirimMessage,
+                },
+            });
+
+            if (aiReply) {
+                msg.reply(aiReply);
+            }
+        } catch (err) {
+            console.error('❌ [Error AI Assistant]:', err?.message || err);
+            const isRateLimit = /429|RESOURCE_EXHAUSTED|UNAVAILABLE/i.test(String(err?.message || err));
+            msg.reply(isRateLimit
+                ? '⏳ Server AI lagi rame/kena limit nih bro, tunggu bentar terus gas lagi ya!'
+                : '❌ Waduh AI-nya lagi ngadat bentar bro, coba ulangin lagi ya!');
         }
     }
 });
