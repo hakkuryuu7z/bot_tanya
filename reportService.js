@@ -431,9 +431,33 @@ async function getPBByDate(db, dateStr = null) {
         AND (h.obi_recid IS NULL OR h.obi_recid NOT LIKE 'B%');
     `;
 
-    const [resStatus, resSales] = await Promise.all([
+    const queryMembersText = `
+        SELECT
+            h.obi_kdmember AS kode_member,
+            COALESCE(MAX(c.cus_namamember), 'NON MEMBER') AS nama_member,
+            MAX(c.cus_pic_member) AS mr,
+            COUNT(DISTINCT h.obi_nopb) AS jumlah_pb,
+            SUM(
+                ROUND(
+                    (CASE
+                        WHEN COALESCE(d.obi_qtyrealisasi, 0) <> 0 THEN d.obi_qtyrealisasi
+                        ELSE d.obi_qtyorder
+                    END) * (d.obi_hargasatuan + COALESCE(d.obi_ppn, 0) - COALESCE(d.obi_diskon, 0))
+                )
+            ) AS total_pb_rp
+        FROM tbtr_obi_h h
+        JOIN tbtr_obi_d d ON h.obi_notrans = d.obi_notrans AND h.obi_tgltrans = d.obi_tgltrans
+        LEFT JOIN tbmaster_customer c ON h.obi_kdmember = c.cus_kodemember
+        WHERE ${dateFilterOrder}
+        AND (h.obi_recid IS NULL OR h.obi_recid NOT LIKE 'B%')
+        GROUP BY h.obi_kdmember
+        ORDER BY total_pb_rp DESC;
+    `;
+
+    const [resStatus, resSales, resMembers] = await Promise.all([
         db.query(queryStatusText, params),
         db.query(querySalesText, params),
+        db.query(queryMembersText, params),
     ]);
 
     let totalRows = 0;
@@ -443,12 +467,21 @@ async function getPBByDate(db, dateStr = null) {
         return { status: row.status, jumlah };
     });
 
+    const daftarMemberPB = resMembers.rows.map(r => ({
+        kode_member: r.kode_member,
+        nama_member: r.nama_member ? r.nama_member.trim() : '-',
+        mr: r.mr ? r.mr.trim() : '-',
+        jumlah_pb: parseInt(r.jumlah_pb, 10) || 0,
+        total_pb_rp: parseFloat(r.total_pb_rp) || 0,
+    }));
+
     const targetDate = isValidDate ? new Date(`${dateStr}T00:00:00`) : new Date();
     return {
         tanggal: targetDate.toLocaleDateString('id-ID', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }),
         total_pb_rows: totalRows,
         total_sales_pb_rp: resSales.rows[0]?.total_sales ? parseFloat(resSales.rows[0].total_sales) : 0,
         rincian_status: rincianStatus,
+        daftar_member_pb: daftarMemberPB,
     };
 }
 

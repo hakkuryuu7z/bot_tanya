@@ -34,12 +34,28 @@ const AI_WHITELIST = process.env.AI_WHITELIST
     ? process.env.AI_WHITELIST.split(',').map((num) => num.trim()).filter(Boolean)
     : [];
 
+const rawApiKeys = [
+    ...(process.env.GEMINI_API_KEYS ? process.env.GEMINI_API_KEYS.split(',') : []),
+    process.env.GEMINI_API_KEY || '',
+]
+    .map((k) => k.trim())
+    .filter(Boolean);
+
+const apiKeys = [...new Set(rawApiKeys)];
+
 const AI_CONFIG = {
     enabled: process.env.AI_ENABLED !== 'false',
-    apiKey: process.env.GEMINI_API_KEY || '',
+    apiKey: apiKeys[0] || '',
+    apiKeys,
     model: process.env.AI_MODEL || 'gemini-3.5-flash-lite',
+    fallbackModels: process.env.AI_FALLBACK_MODELS
+        ? process.env.AI_FALLBACK_MODELS.split(',').map((m) => m.trim()).filter(Boolean)
+        : ['gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-3.5-flash'],
     cooldownSeconds: parseInt(process.env.AI_COOLDOWN_SECONDS, 10) || 3,
+    debounceMs: parseInt(process.env.AI_DEBOUNCE_MS, 10) || 3000,
 };
+
+const OWNER_WHATSAPP_ID = process.env.OWNER_WHATSAPP_ID || '101881003139285@lid';
 
 module.exports = {
     dbConfig,
@@ -49,4 +65,5 @@ module.exports = {
     ADMIN_WHITELIST,
     AI_WHITELIST,
     AI_CONFIG,
+    OWNER_WHATSAPP_ID,
 };

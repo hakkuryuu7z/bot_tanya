@@ -17,7 +17,7 @@ process.on('uncaughtException', (err) => {
 });
 
 // --- 1. Konfigurasi Database PostgreSQL (Connection Pool) ---
-const { dbConfig, TARGET_NUMBER, INTERVAL_CEK_MENIT } = require('./config');
+const { dbConfig, TARGET_NUMBER, INTERVAL_CEK_MENIT, AI_CONFIG, OWNER_WHATSAPP_ID } = require('./config');
 
 const db = new Pool(dbConfig);
 
@@ -844,19 +844,54 @@ client.on('message_create', async msg => {
         const isAllowedAI = aiService.isAIAllowed(msg.from, msg.author);
         const isAdmin = isAdminUser(msg.from, msg.author);
 
-        let infoMsg = `🪪 *INFO ID WHITELIST*\n\n`;
-        infoMsg += `👤 *ID/Nomor Pengirim:* \`${cleanSender}\`\n`;
+        const contact = await msg.getContact().catch(() => null);
+        const namaUser = contact?.pushname || contact?.name || msg._data?.notifyName || '-';
+        const nomorHp = contact?.number || cleanSender;
+
+        let infoMsg = `🪪 *KARTU ID WHITELIST*\n`;
+        infoMsg += `──────────────────────\n`;
+        infoMsg += `👤 *Nama:* ${namaUser}\n`;
+        infoMsg += `🆔 *ID Pengirim:* \`${cleanSender}\`\n`;
+        if (nomorHp && nomorHp !== cleanSender) {
+            infoMsg += `📱 *No. HP:* \`${nomorHp}\`\n`;
+        }
         if (isGroup) {
-            infoMsg += `👥 *ID Grup:* \`${msg.from}\`\n`;
+            const chat = await msg.getChat().catch(() => null);
+            infoMsg += `👥 *Grup:* ${chat?.name || '-'}\n`;
+            infoMsg += `🏷️ *ID Grup:* \`${msg.from}\`\n`;
         }
         infoMsg += `🤖 *Akses AI:* ${isAllowedAI ? '✅ Sudah Terdaftar' : '❌ Belum Terdaftar'}\n`;
-        infoMsg += `🔐 *Akses Admin:* ${isAdmin ? '✅ Ya' : '❌ Tidak'}\n\n`;
-        infoMsg += `📋 *Tinggal tambahin ke \`.env\` (AI_WHITELIST):*\n`;
-        infoMsg += isGroup
-            ? `• Khusus orang ini aja: \`${cleanSender}\`\n• Semua member grup ini: \`${msg.from}\``
-            : `• Copy ID ini: \`${cleanSender}\``;
+        infoMsg += `🔐 *Akses Admin:* ${isAdmin ? '✅ Ya' : '❌ Tidak'}\n`;
+        infoMsg += `──────────────────────\n`;
+        infoMsg += `_Kartu ID ini sudah dikirim ke Admin (Wildan) untuk dicek/didaftarkan._`;
 
-        msg.reply(infoMsg.trim());
+        await msg.reply(infoMsg.trim());
+
+        if (OWNER_WHATSAPP_ID) {
+            let ownerMsg = `📩 *PERMINTAAN KARTU ID WHITELIST*\n`;
+            ownerMsg += `──────────────────────\n`;
+            ownerMsg += `👤 *Nama:* ${namaUser}\n`;
+            ownerMsg += `🆔 *ID Pengirim:* \`${cleanSender}\`\n`;
+            if (nomorHp && nomorHp !== cleanSender) {
+                ownerMsg += `📱 *No. HP:* \`${nomorHp}\`\n`;
+            }
+            if (isGroup) {
+                const chat = await msg.getChat().catch(() => null);
+                ownerMsg += `👥 *Dari Grup:* ${chat?.name || '-'} (\`${msg.from}\`)\n`;
+            } else {
+                ownerMsg += `💬 *Via:* Private Chat (DM)\n`;
+            }
+            ownerMsg += `🤖 *Status AI:* ${isAllowedAI ? '✅ Sudah Terdaftar' : '❌ Belum Terdaftar'}\n`;
+            ownerMsg += `──────────────────────\n`;
+            ownerMsg += `📋 *Copy ke \`.env\` (AI_WHITELIST):*\n`;
+            ownerMsg += isGroup
+                ? `• User ini: \`${cleanSender}\`\n• Grup ini: \`${msg.from}\``
+                : `• \`${cleanSender}\``;
+
+            await client.sendMessage(OWNER_WHATSAPP_ID, ownerMsg.trim()).catch(err => {
+                console.error('⚠️ Gagal kirim kartu ID whitelist ke Owner:', err.message);
+            });
+        }
     }
 
     else if (pesan === '.tanya' || pesan === '.menu') {
@@ -2325,6 +2360,8 @@ ${totalStr}
     // ==========================================
     else if (pesan === '.resetai' || pesan === '!resetai') {
         if (!aiService.isAIAllowed(msg.from, msg.author)) return;
+        const senderKey = msg.author || msg.from;
+        clearAIMessageBuffer(`${msg.from}::${senderKey}`);
         aiService.clearHistory(msg.from);
         msg.reply('🧹 Riwayat obrolan AI untuk chat ini sudah direset.');
     }
@@ -2340,12 +2377,19 @@ ${totalStr}
             return;
         }
 
+        const senderKey = msg.author || msg.from;
+        const bufferKey = `${msg.from}::${senderKey}`;
+        const hasActiveBuffer = aiMessageBuffers.has(bufferKey);
+
         const isGroup = msg.from.endsWith('@g.us');
         let shouldTriggerAI = isExplicitAI;
 
         if (!shouldTriggerAI && !msg.fromMe) {
             if (!isGroup) {
                 // Di DM / Private Chat: langsung respon tanpa perlu .ai
+                shouldTriggerAI = true;
+            } else if (hasActiveBuffer) {
+                // Lanjutan chat beruntun di grup saat buffer masih aktif
                 shouldTriggerAI = true;
             } else {
                 // Di Grup: respon jika mention bot atau reply pesan bot
@@ -2379,17 +2423,61 @@ ${totalStr}
             return;
         }
 
+        enqueueAIMessage({
+            bufferKey,
+            chatId: msg.from,
+            senderKey,
+            promptText,
+            msg,
+            isAdmin: isAdminUser(msg.from, msg.author),
+        });
+    }
+});
+
+// --- Buffer Debounce Pesan Beruntun untuk AI ---
+const aiMessageBuffers = new Map(); // `${chatId}::${senderKey}` -> { messages, timer, lastMsg, isAdmin }
+
+function clearAIMessageBuffer(bufferKey) {
+    const existing = aiMessageBuffers.get(bufferKey);
+    if (existing?.timer) {
+        clearTimeout(existing.timer);
+    }
+    aiMessageBuffers.delete(bufferKey);
+}
+
+function enqueueAIMessage({ bufferKey, chatId, senderKey, promptText, msg, isAdmin }) {
+    const existing = aiMessageBuffers.get(bufferKey);
+    const debounceMs = AI_CONFIG.debounceMs || 3000;
+
+    if (existing) {
+        clearTimeout(existing.timer);
+        existing.messages.push(promptText);
+        existing.lastMsg = msg;
+        existing.isAdmin = isAdmin;
+    }
+
+    const entry = existing || {
+        messages: [promptText],
+        lastMsg: msg,
+        isAdmin,
+        timer: null,
+    };
+
+    entry.timer = setTimeout(async () => {
+        aiMessageBuffers.delete(bufferKey);
+        const combinedPrompt = entry.messages.join('\n').trim();
+        const targetMsg = entry.lastMsg;
+        if (!combinedPrompt) return;
+
         try {
-            const chat = await msg.getChat().catch(() => null);
+            const chat = await targetMsg.getChat().catch(() => null);
             if (chat) await chat.sendStateTyping().catch(() => {});
 
-            const senderKey = msg.author || msg.from;
-            const isAdmin = isAdminUser(msg.from, msg.author);
             const aiReply = await aiService.ask({
-                chatId: msg.from,
+                chatId,
                 senderKey,
-                prompt: promptText,
-                isAdmin,
+                prompt: combinedPrompt,
+                isAdmin: entry.isAdmin,
                 deps: {
                     db,
                     stokpoinService,
@@ -2399,17 +2487,19 @@ ${totalStr}
             });
 
             if (aiReply) {
-                msg.reply(aiReply);
+                targetMsg.reply(aiReply);
             }
         } catch (err) {
             console.error('❌ [Error AI Assistant]:', err?.message || err);
             const isRateLimit = /429|RESOURCE_EXHAUSTED|UNAVAILABLE/i.test(String(err?.message || err));
-            msg.reply(isRateLimit
+            targetMsg.reply(isRateLimit
                 ? '⏳ Server AI lagi rame/kena limit nih bro, tunggu bentar terus gas lagi ya!'
                 : '❌ Waduh AI-nya lagi ngadat bentar bro, coba ulangin lagi ya!');
         }
-    }
-});
+    }, debounceMs);
+
+    aiMessageBuffers.set(bufferKey, entry);
+}
 
 // Start the client
 client.initialize();

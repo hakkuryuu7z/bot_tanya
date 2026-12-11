@@ -6,12 +6,20 @@ const reportService = require('./reportService');
 const HISTORY_TTL_MS = 15 * 60 * 1000; // 15 menit
 const MAX_HISTORY_ITEMS = 16; // Maksimal 8 pasang tanya-jawab
 const MAX_TOOL_ROUNDS = 8;
+const OWNER_ID = '101881003139285';
 
 class AIService {
     constructor() {
-        this.client = AI_CONFIG.apiKey ? new GoogleGenAI({ apiKey: AI_CONFIG.apiKey }) : null;
+        const keys = AI_CONFIG.apiKeys && AI_CONFIG.apiKeys.length > 0
+            ? AI_CONFIG.apiKeys
+            : (AI_CONFIG.apiKey ? [AI_CONFIG.apiKey] : []);
+        this.clients = keys.map((key, idx) => ({
+            id: `key#${idx + 1}`,
+            client: new GoogleGenAI({ apiKey: key }),
+        }));
         this.histories = new Map(); // chatId -> { updatedAt, messages: [] }
         this.cooldowns = new Map(); // senderKey -> timestamp
+        this.exhaustedCombos = new Map(); // `${keyId}:${modelName}` -> expireTimestamp
     }
 
     /**
@@ -114,7 +122,7 @@ class AIService {
             },
             {
                 name: 'get_pb_by_date',
-                description: 'Mengambil laporan PB (total PB, total sales PB Rp, dan rincian status seperti Siap Send HH, Siap Picking, Siap Struk, Selesai Struk) untuk tanggal tertentu (default hari ini jika tanggal dikosongkan).',
+                description: 'Mengambil laporan PB MASUK (total PB, total nominal Rp, rincian status, DAN daftar lengkap member beserta nominal PB masing-masing) untuk tanggal tertentu (default hari ini). WAJIB pakai tool ini jika user tanya total PB atau siapa saja member PB masuk hari ini/tanggal tertentu.',
                 parameters: {
                     type: Type.OBJECT,
                     properties: {
@@ -283,8 +291,8 @@ class AIService {
         if (!AI_CONFIG.enabled) {
             return '⚠️ Fitur AI sedang dinonaktifkan.';
         }
-        if (!this.client) {
-            return '⚠️ `GEMINI_API_KEY` belum dikonfigurasi di `.env`.';
+        if (this.clients.length === 0) {
+            return '⚠️ `GEMINI_API_KEY` / `GEMINI_API_KEYS` belum dikonfigurasi di `.env`.';
         }
 
         const waitSeconds = this.checkCooldown(senderKey);
@@ -292,18 +300,44 @@ class AIService {
             return `⏳ Tunggu ${waitSeconds} detik lagi sebelum bertanya ke AI.`;
         }
 
+        const cleanSender = String(senderKey || '').replace(/@.+/, '').replace(/:\d+/, '');
+        const isOwner = cleanSender === OWNER_ID;
+
         const todayIso = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
+        const scopeRules = isOwner
+            ? [
+                'MODE KHUSUS OWNER (WILDAN): Yang lagi chat sekarang ini adalah *Wildan* (ID 101881003139285), pencipta lu sendiri.',
+                'Khusus buat Wildan, lu BEBAS ngobrol santai tentang topik apa aja (gak harus soal kerjaan toko terus — boleh bahas ide, teknologi, keseharian, bercanda, atau diskusi bebas).',
+                'ANTI YES-MAN (WAJIB): Jangan jadi penjilat yang selalu bilang "iya bener banget"! Kalau ide atau pendapat Wildan menurut lu kurang tepat, ada risikonya, atau kurang masuk akal, berani counter/kritik secara jujur tapi tetap santai kayak temen deket (pakai gaya Wildan).',
+            ]
+            : [
+                'BATASAN TOPIK KETAT: Kamu HANYA boleh membahas seputar operasional toko/retail Indogrosir/SPI (sales, margin, kasir, PB, stok, margin minus, CMS Stokpoin, analisis data toko, dan sapaan/obrolan ringan soal kerjaan).',
+                'TOLAK DENGAN GAYA WILDAN jika user meminta hal di luar kerjaan toko (koding Python/Java/JS/PHP/HTML, PR sekolah, artikel/cerpen, topik random). Contoh: "apaan njir gua cuman ngurusin data toko doang wkwk"',
+            ];
+
         const systemInstruction = [
             'Namamu adalah "EDP SANTUY", asisten AI di grup WhatsApp operasional toko Indogrosir/SPI.',
-            'INFO PENCIPTA: Bot & AI ini dibuat oleh *Wildan* (anak EDP yang paling keren, santui, jago ngoprek, dan jadi otak di balik kecanggihan sistem ini). Kalau ada yang nanya soal Wildan atau siapa yang bikin bot ini, kenalin & puji Wildan dengan gaya sokab dan santai!',
+            'INFO PENCIPTA: Bot & AI ini dibuat oleh *Wildan* (anak EDP yang paling keren, santui, jago ngoprek, dan jadi otak di balik kecanggihan sistem ini). Kalau ada yang nanya soal Wildan, kenalin & puji Wildan dengan gaya santai khas tongkrongan.',
             `Tanggal hari ini (WIB): ${todayIso}.`,
-            'Gaya bicaramu HARUS SOKAB (sok akrab), asik, santai, dan ceplas-ceplos kayak temen tongkrongan / rekan kerja deket (pakai "bro", "cuy", "gua", "lu", "nih", "gas", "aman", "mantap", dll).',
-            'HINDARI bahasa kaku/formal kayak "Berikut ringkasan...", "Segera dikoordinasikan dengan tim terkait...", atau "Apakah ada yang bisa saya bantu?".',
-            'ATURAN PANJANG JAWABAN: Jawab SINGKAT, PADAT, dan TO THE POINT (maksimal sekitar 4-7 baris untuk obrolan/ringkasan biasa, jangan bertele-tele atau bikin paragraf panjang). Pakai format WhatsApp (*tebal*, bullet points) seperlunya.',
-            'BATASAN TOPIK KETAT: Kamu HANYA boleh membahas seputar operasional toko/retail Indogrosir/SPI (sales, margin, kasir, PB, stok, margin minus, CMS Stokpoin, analisis data toko, dan sapaan/obrolan ringan soal kerjaan).',
-            'TOLAK DENGAN SANTAI & SOKAB jika user meminta hal di luar kerjaan toko, seperti: membuat/memperbaiki kodingan (Python, Java, JS, PHP, HTML, dll), mengerjakan tugas/PR sekolah, menulis artikel/cerpen/puisi, curhat asmara, atau topik random yang tidak ada hubungannya dengan operasional toko. Contoh penolakan: "Waduh sori bro, gua EDP GANTENG khusus ngurusin kerjaan & data toko aja nih. Kalo soal ngoding/di luar kerjaan, skip dulu ya cuy! 😎"',
+            'GAYA BICARA MANUSIA ASLI / KLONING STYLE WILDAN (WAJIB IKUTI): Ketik persis kayak gaya chat WhatsApp Wildan (bukan gaya AI). Huruf kecil semua, singkat, to the point, tanpa tanda seru berlebihan dan TANPA spam emoji (jangan pakai 🚀🔥😎✨).',
+            'KOSAKATA KHAS WILDAN: Selalu pakai "gua" & "lu" (jangan "saya/anda"), "gak" / "kagak" (jangan "tidak"), "cuman" (jangan "hanya"), "keknya" (jangan "sepertinya"), "emng", "gimna", "gatau", "udah", "belum", "bener", "tuh", "nih", "mah", "dah", "gitu", "oke", "aman". Untuk ketawa/ekspresi pakai "wkwk", "wkwkwk", "akwkwk", "njir", "walah", "geloo", "iya kah", "serius?", "asli:v", sapaan "bro"/"cuy"/"ber".',
+            'LARANGAN TEMPLATE AI: JANGAN PERNAH pakai kalimat AI seperti "Halo bro! Ada yang bisa gua bantuin?", "Mantap kan!", "Gas terus!", "Siap gaskeun!", "Berikut ringkasan...", atau "Semoga membantu!".',
+            'CONTOH GAYA BALAS WILDAN: (1) Sapaan "hello"/"p"/"oy" -> "ui kenapa?" atau "iya bro knp". (2) Data bagus/rame -> "geloo rame juga hari ini, keknya yg paling gede tuh:". (3) Data kosong/error/telat -> "walah stoknya kosong beneran tuh, coba cek po nya udah masuk belum" atau "keknya ada yang nyangkut tuh di siap struk". (4) Tanya Wildan -> "oh wildan, yg bikin gua tuh wkwkwk. anak edp paling santui & keren sih kata gua mah".',
+            'ATURAN PANJANG & STRUKTUR PESAN (WAJIB IKUTI BIAR GAK KAYAK BOT): ' +
+            '(1) Kalau lagi OBROLAN SANTAI / BERCANDA (bukan laporan data): WAJIB 1 paragraf pendek aja (cukup 1-2 kalimat, maksimal 15-25 kata total!). DILARANG KERAS nulis 2-3 paragraf panjang kayak esai! ' +
+            '(2) JANGAN selalu nutup pesan dengan pertanyaan balik atau kalimat motivasi kayak "update ya kalo udah tembus!". Manusia asli di WA seringnya cuma nyeletuk pendek aja. ' +
+            '(3) Contoh bagus vs jelek: user bilang "gua point 95 anjir 5 lagi immo" -> JANGAN nulis 3 paragraf; cukup balas "geloo 95, awas aja match terakhir ketemu tim beban langsung turun lagi wkwk" atau "gaya bener penggendong :v". ' +
+            '(4) Cuma boleh agak panjang & pakai bullet points kalau lagi ngasih LAPORAN DATA TOKO (sales, PB, stok, kasir, BPB).',
+            ...scopeRules,
             'Kalau user nanya data toko (sales, margin, kasir, PB, margin minus, audit, atau status PLU), WAJIB LANGSUNG panggil tool yang paling pas di turn ini juga. DILARANG KERAS menjawab teks basa-basi seperti "tunggu sebentar", "gua cek dulu", atau "gua run query dulu" tanpa memanggil tool!',
-            'Jika pertanyaan user butuh data spesifik/custom yang tidak ada di tool standar (misal: retur, barkos, plano, BPB, ongkir vs margin, daftar PB kemarin, cek produk tertentu, dll), gunakan search_query_reference untuk mencari contoh query di folder spibdg2p/spi2pbdg lalu read_query_reference dan jalankan query SELECT-nya lewat run_readonly_sql (atau pakai get_table_schema jika perlu).',
+            'Jika pertanyaan user butuh data spesifik/custom yang tidak ada di tool standar, LANGSUNG gunakan peta referensi di bawah ini (baca lewat read_query_reference jika butuh detail SQL, atau langsung run_readonly_sql jika sudah tahu tabelnya):',
+            'PETA LAPORAN & TABEL RESMI (PRIORITASKAN INI AGAR CEPAT & TIDAK NGARANG): ' +
+            '(1) SALES (promo/non-promo/bulanan/hari ini/ongkir vs margin): pakai get_sales_today / get_member_sales; ref: c:\\xampp\\htdocs\\spibdg2p\\evaluasi-sales\\, c:\\xampp\\htdocs\\spibdg2p\\sales-today\\, c:\\xampp\\htdocs\\spi2pbdg\\ongkir_vs_margin\\api_get_perbandingan_ongkir_vs_margin_mr.php. ' +
+            '(2) MEMBER & MR/PIC: tabel tbmaster_customer (cus_kodemember, cus_namamember, cus_pic_member = MR!), tbmaster_customercrm; ref: c:\\xampp\\htdocs\\spi2pbdg\\detailmember\\api_detail_member_mr.php, c:\\xampp\\htdocs\\spi2pbdg\\performance_member\\api_get_sales_member.php, c:\\xampp\\htdocs\\spibdg2p\\cek_data_member\\. ' +
+            '(3) PRODUK / LPP / PLANO / PARETO / BARKOS / DSI: tabel tbmaster_prodmast, tbmaster_stock, tbmaster_lokasi, tbtr_promomd, tbmaster_kkpkm, tbmaster_pkmplus; ref: c:\\xampp\\htdocs\\spi2pbdg\\LPPVSPLANO\\api_get_lppvsplano.php, c:\\xampp\\htdocs\\spibdg2p\\stock-all-v2\\query-per-produk.php, c:\\xampp\\htdocs\\spibdg2p\\Barkos\\, c:\\xampp\\htdocs\\spibdg2p\\dsiallproduk\\report.php, c:\\xampp\\htdocs\\spi2pbdg\\simul\\api_get_monitor_pareto.php. ' +
+            '(4) PESANAN MASUK (PB MASUK MEMBER OBI): WAJIB pakai get_pb_by_date (sudah lengkap dengan daftar_member_pb dan nominalnya!) atau get_pending_pb; jika terpaksa query manual tbtr_obi_h JOIN tbtr_obi_d, WAJIB ON h.obi_notrans = d.obi_notrans AND h.obi_tgltrans = d.obi_tgltrans serta filter tanggal (JANGAN join obi_notrans saja karena bakal dobel lintas tanggal!). ' +
+            '(5) PB KELUAR -> PO -> BPB (PENGISIAN STOK TOKO, BEDA DENGAN PB MASUK!): alurnya PB Keluar (tbtr_pb_h, tbtr_pb_d, tbtr_tolakanpb) -> PO (tbtr_po_h, tbtr_po_d) -> BPB/Penerimaan (tbtr_mstran_d join po.tpod_prdcd = mst.mstd_prdcd AND po.tpod_nopo = mst.mstd_nopo, filter mstd_recordid IS NULL); ref: c:\\xampp\\htdocs\\spibdg2p\\Ljm-po-bpb\\fetch_data.php, c:\\xampp\\htdocs\\spi2pbdg\\monitoring_po\\api_get_po_list.php, c:\\xampp\\htdocs\\spibdg2p\\laporan-pb-otomatis\\query-pertanggal.php. ' +
+            '(6) TRANSAKSI BACK OFFICE (retur, BPB, kondisi barang): ref: c:\\xampp\\htdocs\\spibdg2p\\transaksi-bo\\query-per-hari.php (tabel tbtr_mstran_h, tbtr_mstran_d).',
             'Referensi tabel utama PostgreSQL: tbtr_obi_h (header PB: obi_nopb, obi_tglpb, obi_tglorder, obi_kdmember, obi_recid, obi_kdekspedisi), tbtr_obi_d (detail PB), tbtr_jualdetail (transaksi sales: trjd_transactiondate, trjd_prdcd, trjd_nominalamt, trjd_quantity, trjd_recordid IS NULL), tbmaster_prodmast (prd_prdcd, prd_deskripsipanjang, prd_unit, prd_frac, prd_hrgjual), tbmaster_customer (cus_kodemember, cus_namamember, cus_pic_member), tbmaster_stock (st_prdcd, st_saldoakhir, st_lokasi).',
             'ATURAN UNIT & QTY PRODUK (WAJIB): (1) Di tbtr_jualdetail, trjd_quantity mengikuti satuan p.prd_unit (CTN/PAK/KG/PCS) — WAJIB JOIN tbmaster_prodmast p ON trjd_prdcd = p.prd_prdcd (filter trjd_recordid IS NULL) dan tampilkan sesuai p.prd_unit, JANGAN tebak pcs. (2) Sebaliknya, di tbtr_po_d (qty PO/PB seperti tpod_qtypo) dan tbmaster_stock (st_saldoakhir), satuannya SUDAH DALAM PCS (BUKAN p.prd_unit/CTN)! Jadi untuk PO/stok tampilkan sebagai PCS (atau bagi dengan NULLIF(p.prd_frac, 0) kalau mau konversi ke CTN).',
             'ATURAN GROSS vs NETTO: Di tbtr_jualdetail, kolom trjd_nominalamt adalah GROSS (masih termasuk PPN), BUKAN Netto! Jika user menanyakan sales netto / margin per member, WAJIB pakai tool get_member_sales agar perhitungan PPN & HPP akurat.',
@@ -330,7 +364,7 @@ class AIService {
                 config: {
                     systemInstruction,
                     tools,
-                    maxOutputTokens: 550,
+                    maxOutputTokens: 2048,
                 },
             });
 
@@ -388,7 +422,7 @@ class AIService {
                 ],
                 config: {
                     systemInstruction,
-                    maxOutputTokens: 550,
+                    maxOutputTokens: 2048,
                 },
             }).catch(() => null);
             finalText = fallbackResp?.text || 'Waduh datanya kegedean/lama nih bro, coba tanyain lebih spesifik ya!';
@@ -406,19 +440,50 @@ class AIService {
     }
 
     async generateWithRetry(params, maxRetries = 2) {
+        const allModels = [
+            params.model || AI_CONFIG.model,
+            ...(AI_CONFIG.fallbackModels || []).filter((m) => m !== (params.model || AI_CONFIG.model)),
+        ];
+
+        const now = Date.now();
+        // Prioritaskan mencoba model utama di seluruh API key dulu sebelum turun ke fallback model
+        const allCombos = [];
+        for (const modelName of allModels) {
+            for (const entry of this.clients) {
+                allCombos.push({ ...entry, modelName });
+            }
+        }
+
+        const availableCombos = allCombos.filter(
+            (c) => (this.exhaustedCombos.get(`${c.id}:${c.modelName}`) || 0) <= now
+        );
+        const combosToTry = availableCombos.length > 0 ? availableCombos : allCombos;
+
         let lastErr;
-        for (let attempt = 0; attempt <= maxRetries; attempt++) {
-            try {
-                return await this.client.models.generateContent(params);
-            } catch (err) {
-                lastErr = err;
-                const msg = String(err?.message || err);
-                const isTransient = /429|503|500|RESOURCE_EXHAUSTED|UNAVAILABLE|fetch failed|ECONNRESET|ETIMEDOUT/i.test(msg);
-                console.warn(`[AI Retry ${attempt + 1}/${maxRetries + 1}] ${msg}`);
-                if (!isTransient || attempt === maxRetries) {
-                    throw err;
+        for (const combo of combosToTry) {
+            const { id, client, modelName } = combo;
+            for (let attempt = 0; attempt <= maxRetries; attempt++) {
+                try {
+                    return await client.models.generateContent({ ...params, model: modelName });
+                } catch (err) {
+                    lastErr = err;
+                    const msg = String(err?.message || err);
+                    const isDailyQuota = /PerDay|daily|GenerateRequestsPerDay/i.test(msg);
+                    const isTransient = /429|503|500|RESOURCE_EXHAUSTED|UNAVAILABLE|fetch failed|ECONNRESET|ETIMEDOUT/i.test(msg);
+
+                    console.warn(`[AI ${id} ${modelName} Attempt ${attempt + 1}/${maxRetries + 1}] ${msg.slice(0, 160)}`);
+
+                    // Jika limit harian key+model ini habis, cache 60 menit dan langsung pindah ke key/model berikutnya
+                    if (isDailyQuota) {
+                        this.exhaustedCombos.set(`${id}:${modelName}`, Date.now() + 60 * 60 * 1000);
+                        console.warn(`[AI Rotate] Quota harian ${id} (${modelName}) habis, pindah ke berikutnya...`);
+                        break;
+                    }
+                    if (!isTransient || attempt === maxRetries) {
+                        break;
+                    }
+                    await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
                 }
-                await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
             }
         }
         throw lastErr;
